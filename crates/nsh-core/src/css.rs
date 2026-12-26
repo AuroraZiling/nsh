@@ -1142,6 +1142,38 @@ fn stop_position(s: &str, conic: bool) -> Option<DefiniteLength> {
     }
 }
 
+/// Shape and size before a radial gradient's optional `at` position.
+/// One length implies a circle; two lengths or percentages an ellipse.
+fn radial_size(words: &[&str]) -> Option<(bool, GradientSize)> {
+    let (circle, radii) = match words {
+        [shape @ ("circle" | "ellipse"), rest @ ..]
+        | [rest @ .., shape @ ("circle" | "ellipse")] => (Some(*shape == "circle"), rest),
+        _ => (None, words),
+    };
+    let size = match radii {
+        [] | ["farthest-corner"] => GradientSize::FarthestCorner,
+        ["closest-side"] => GradientSize::ClosestSide,
+        ["closest-corner"] => GradientSize::ClosestCorner,
+        ["farthest-side"] => GradientSize::FarthestSide,
+        [r] if circle != Some(false) => {
+            let r = px(length(r).filter(|&v| v >= 0.0)?).into();
+            return Some((true, GradientSize::Radii { x: r, y: r }));
+        }
+        [x, y] if circle != Some(true) => {
+            let radius = |s: &str| {
+                length_or_percent(s)
+                    .filter(|r| r.to_points(px(1.0).into(), REM_SIZE) >= Points::ZERO)
+            };
+            GradientSize::Radii {
+                x: radius(x)?,
+                y: radius(y)?,
+            }
+        }
+        _ => return None,
+    };
+    Some((circle.unwrap_or(false), size))
+}
+
 /// Reads a gradient's geometry argument (without its interpolation
 /// method) into `kind`; false when the argument is a color stop or invalid.
 fn configure(kind: &mut GradientKind, arg: &str) -> bool {
@@ -1185,42 +1217,17 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
             }
         }
         GradientKind::Radial { circle, size, x, y } => {
-            let (mut next_circle, mut next_size, mut next_pos) = (None, None, None);
-            for (i, &word) in w.iter().enumerate() {
-                match word {
-                    "circle" if next_circle.is_none() => next_circle = Some(true),
-                    "ellipse" if next_circle.is_none() => next_circle = Some(false),
-                    "closest-side" if next_size.is_none() => {
-                        next_size = Some(GradientSize::ClosestSide);
-                    }
-                    "closest-corner" if next_size.is_none() => {
-                        next_size = Some(GradientSize::ClosestCorner);
-                    }
-                    "farthest-side" if next_size.is_none() => {
-                        next_size = Some(GradientSize::FarthestSide);
-                    }
-                    "farthest-corner" if next_size.is_none() => {
-                        next_size = Some(GradientSize::FarthestCorner);
-                    }
-                    "at" => {
-                        let Some(pos) = position(&w[i + 1..]) else {
-                            return false;
-                        };
-                        next_pos = Some(pos);
-                        break;
-                    }
-                    _ => return false,
-                }
-            }
-            if let Some(c) = next_circle {
-                *circle = c;
-            }
-            if let Some(s) = next_size {
-                *size = s;
-            }
-            if let Some((px, py)) = next_pos {
+            let at = w.iter().position(|&s| s == "at").unwrap_or(w.len());
+            let Some((shape, extent)) = radial_size(&w[..at]) else {
+                return false;
+            };
+            if at < w.len() {
+                let Some((px, py)) = position(&w[at + 1..]) else {
+                    return false;
+                };
                 (*x, *y) = (Percentage(px), Percentage(py));
             }
+            (*circle, *size) = (shape, extent);
             true
         }
         GradientKind::Conic { from, x, y } => {
@@ -2349,6 +2356,44 @@ mod tests {
     }
 
     #[test]
+    fn radial_gradient_radii() {
+        use crate::geometry::size;
+
+        let bounds = size(px(200.0), px(100.0));
+        for shape in ["circle 50px", "50px circle", "50px"] {
+            let g = gradient(&format!("radial-gradient({shape}, red, blue)")).unwrap();
+            assert!(matches!(g.kind, GradientKind::Radial { circle: true, .. }));
+            assert_eq!(g.line_length(bounds), px(50.0));
+        }
+        let g = gradient("radial-gradient(66% 76% at 25% 75%, red, blue)").unwrap();
+        let GradientKind::Radial {
+            circle,
+            size: extent,
+            x,
+            y,
+        } = g.kind
+        else {
+            panic!();
+        };
+        assert!(!circle);
+        assert_eq!(point(x, y), point(percentage(0.25), percentage(0.75)));
+        assert_eq!(
+            extent.radii(circle, point(x, y), bounds),
+            size(px(132.0), px(76.0))
+        );
+
+        let g = gradient("repeating-radial-gradient(25% 2rem ellipse, red 10px, blue)").unwrap();
+        assert!(g.repeating);
+        assert_eq!(g.line_length(bounds), px(50.0));
+        assert_eq!(g.resolved_stops(bounds)[0].1, percentage(0.2));
+        assert_eq!(g.line_length(size(px(400.0), px(100.0))), px(100.0));
+
+        let g = gradient("radial-gradient(ellipse 0 12px, red, blue 10px)").unwrap();
+        assert_eq!(g.line_length(bounds), Points::ZERO);
+        assert!(g.resolved_stops(bounds)[1].1.0.is_finite());
+    }
+
+    #[test]
     fn rejects_invalid_gradient_geometry_tokens() {
         for bad in [
             // Linear: empty, duplicate, contradictory, trailing, or unknown tokens.
@@ -2365,9 +2410,19 @@ mod tests {
             "linear-gradient(0 garbage, red, blue)",
             "linear-gradient(45deg garbage in oklab, red, blue)",
             "linear-gradient(to top bottom in oklch, red, blue)",
-            // Radial: trailing, unsupported lengths, duplicate shape/size, empty/bad `at`.
+            // Radial: trailing, invalid radii, duplicate shape/size, empty/bad `at`.
             "radial-gradient(circle garbage, red, blue)",
-            "radial-gradient(circle 50px, red, blue)",
+            "radial-gradient(circle 50%, red, blue)",
+            "radial-gradient(50%, red, blue)",
+            "radial-gradient(ellipse 50px, red, blue)",
+            "radial-gradient(circle 10px 20px, red, blue)",
+            "radial-gradient(10px 20px circle, red, blue)",
+            "radial-gradient(10px ellipse 20px, red, blue)",
+            "radial-gradient(10px 20px 30px, red, blue)",
+            "radial-gradient(-10px, red, blue)",
+            "radial-gradient(-10% 20px, red, blue)",
+            "radial-gradient(30% -20px, red, blue)",
+            "radial-gradient(closest-side 20px, red, blue)",
             "radial-gradient(circle ellipse, red, blue)",
             "radial-gradient(circle circle, red, blue)",
             "radial-gradient(closest-side farthest-corner, red, blue)",
