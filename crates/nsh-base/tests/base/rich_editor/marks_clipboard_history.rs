@@ -502,6 +502,31 @@ fn pasted_inline_html_merges_into_the_paragraph() {
 }
 
 #[test]
+fn a_rich_paste_joins_matching_marks_and_undo_restores_the_selection() {
+    let mut app = start_any(
+        json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "abcd", "marks": [{"type": "bold"}]}
+        ]}]}),
+    );
+    focus(&mut app);
+    keys(&mut app, &["right"]);
+    select_right(&mut app, 2);
+    see(&mut app, "Sel 2-4");
+
+    paste_html(&mut app, "x😀", "<p><strong>x😀</strong></p>");
+    let pasted = r#"doc(paragraph(bold("ax😀d")))"#;
+    tree(&mut app, pasted);
+    see(&mut app, "Sel 5-5");
+
+    keys(&mut app, &["mod+z"]);
+    tree(&mut app, r#"doc(paragraph(bold("abcd")))"#);
+    see(&mut app, "Sel 2-4");
+    keys(&mut app, &["mod+shift+z"]);
+    tree(&mut app, pasted);
+    see(&mut app, "Sel 5-5");
+}
+
+#[test]
 fn html_pasted_into_a_code_block_is_its_text() {
     let mut app = start(json!({"type": "doc", "content": [{"type": "codeBlock"}]}));
     focus(&mut app);

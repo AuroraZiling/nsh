@@ -438,6 +438,32 @@ mod tests {
     }
 
     #[test]
+    fn replacing_at_explicit_positions_keeps_marks_and_maps_the_selection() {
+        let s = schema();
+        let strong = s.mark("strong", None).unwrap();
+        let text = s.text("a😀b", vec![strong]);
+        let para = node(&s, "paragraph", vec![text.clone()]);
+        let state = state(&s, doc(&s, vec![para]), vec![]);
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(tr.doc(), 4, Some(2)));
+        tr.insert_text("x", Some(2), Some(4));
+        assert_eq!(
+            tr.doc().child(0).content().children(),
+            &[text.with_text("axb")]
+        );
+        assert_eq!(tr.selection(), TextSelection::create(tr.doc(), 3, None));
+        assert_eq!(tr.steps.len(), 1);
+        assert_eq!(tr.steps[0].apply(state.doc()).unwrap(), *tr.doc());
+
+        let replaced = tr.doc().clone();
+        for (from, to) in [(3, 2), (2, 99)] {
+            tr.insert_text("!", Some(from), Some(to));
+            assert_eq!(tr.doc(), &replaced);
+            assert_eq!(tr.steps.len(), 1);
+        }
+    }
+
+    #[test]
     fn setting_the_selection_clears_stored_marks() {
         let s = schema();
         let state = state(&s, doc(&s, vec![p(&s, "ab")]), vec![]);

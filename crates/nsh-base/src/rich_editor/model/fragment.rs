@@ -4,7 +4,7 @@ use std::{fmt, sync::Arc};
 
 use serde_json::Value;
 
-use super::{Node, NodeVisitor, Schema, SchemaError};
+use super::{Node, NodeVisitor, Schema, SchemaError, utf16_position, utf16_to_byte};
 
 /// The part of `child`, which starts at `pos`, between `from` and `to`.
 fn cut_child(child: &Node, pos: usize, from: usize, to: usize) -> Node {
@@ -475,6 +475,20 @@ impl Fragment {
         if from == 0 && to >= self.size {
             return other.clone();
         }
+        // When a single text stays one text, join the three slices once.
+        // Use the actual start offset: a cut inside a surrogate pair
+        // rounds down to the start of the character.
+        if let ([node], [insert]) = (self.nodes(), other.nodes())
+            && let (Some(text), Some(value)) = (node.text(), insert.text())
+            && node.same_markup(insert)
+        {
+            let (start, units) = utf16_position(text, from);
+            let end = start + utf16_to_byte(&text[start..], to - units);
+            if start == 0 && end == text.len() {
+                return other.clone();
+            }
+            return Fragment::from(node.with_text([&text[..start], value, &text[end..]].concat()));
+        }
         let mut content = Vec::with_capacity(self.child_count() + other.child_count() + 1);
         if from > 0 {
             let (children, _, end) = self.overlapping(0, from);
@@ -795,6 +809,25 @@ mod tests {
                     if (from, to) == (0, f.size()) {
                         assert_eq!(spliced.nodes().as_ptr(), other.nodes().as_ptr());
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_splice_in_one_text_rounds_both_ends_like_a_cut() {
+        let s = schema();
+        let f = Fragment::from(tm(&s, "😀中a😀", &["em"]));
+        let other = Fragment::from(tm(&s, "x😀", &["em"]));
+        for from in 0..=f.size() {
+            for to in from..=f.size() {
+                let (before, after) = (f.cut(0, from), f.cut(to, f.size()));
+                let expected = before.append(&other).append(&after);
+                let spliced = f.splice(from, to, &other);
+                assert_eq!(spliced, expected, "{from}..{to}");
+                assert_eq!(spliced.size(), expected.size());
+                if before.size() == 0 && after.size() == 0 {
+                    assert!(spliced.child(0).ptr_eq(other.child(0)));
                 }
             }
         }
