@@ -3511,3 +3511,522 @@ fn a_drag_ends_as_the_bottom_dock_spans_other_regions() {
     app.wait_for("Layout h([*a]) left [*files] open 150 bottom [terminal *b] open 150")
         .unwrap();
 }
+
+/// A compact `DockArea` with a focusable control before it, a focusable button
+/// in the center panel, and a left drawer holding an `<Input>` and a focusable
+/// button, reporting focus/blur counts and the drawer input's text.
+#[component]
+fn CompactFocusWorkspace() -> impl IntoElement {
+    let layout = DockAreaLayout::new(DockLayout::tabs().panel("a")).with_dock(
+        DockPlacement::Left,
+        DockRegion::new(DockLayout::tabs().panel("files")),
+    );
+    let area = component_ref::<DockArea>();
+    let prior_ref = element_ref();
+    let drawer_text = signal(String::new());
+    let focused = signal(String::from("none"));
+    let drawer_input_blurs = signal(0u32);
+    let drawer_btn_blurs = signal(0u32);
+    let center_btn_focuses = signal(0u32);
+    let prior_focuses = signal(0u32);
+    let prior_blurs = signal(0u32);
+    on_key("f6", move |_| {
+        if let Some(api) = area.api::<DockAreaApi>() {
+            api.toggle_dock(DockPlacement::Left);
+        }
+    });
+    on_key("f7", move |_| prior_ref.focus());
+    view()
+        .child(
+            view()
+                .element_ref(&prior_ref)
+                .test_id("prior-btn")
+                .w(px(80.0))
+                .h(px(24.0))
+                .focusable(true)
+                .on_press(|| {})
+                .on_focus(move || {
+                    focused.set("prior".into());
+                    prior_focuses.update(|n| *n += 1);
+                })
+                .on_blur(move || prior_blurs.update(|n| *n += 1))
+                .child(text("Prior")),
+        )
+        .child(
+            view().w(px(390.0)).h(px(500.0)).child(
+                dock_area()
+                    .default_layout(layout)
+                    .compact(true)
+                    .tab_bar_class("flex-row h-6")
+                    .render_tab(|tab: &DockTab| {
+                        view()
+                            .test_id(&format!("tab-{}", tab.panel))
+                            .w(px(80.0))
+                            .h(px(24.0))
+                            .child(text(format!("Tab {}", tab.panel)))
+                    })
+                    .render_panel(move |panel: &DockPanel| match panel.id.as_str() {
+                        "files" => view()
+                            .flex_1()
+                            .child(text("Panel files"))
+                            .child(
+                                nsh_core::element::input()
+                                    .test_id("drawer-input")
+                                    .w(px(140.0))
+                                    .h(px(28.0))
+                                    .value(move || drawer_text.get())
+                                    .on_change(move |v: &str| drawer_text.set(v.to_owned()))
+                                    .on_focus(move || focused.set("drawer-input".into()))
+                                    .on_blur(move || drawer_input_blurs.update(|n| *n += 1)),
+                            )
+                            .child(
+                                view()
+                                    .test_id("drawer-btn")
+                                    .w(px(80.0))
+                                    .h(px(24.0))
+                                    .focusable(true)
+                                    .on_press(|| {})
+                                    .on_focus(move || focused.set("drawer-btn".into()))
+                                    .on_blur(move || drawer_btn_blurs.update(|n| *n += 1))
+                                    .child(text("Drawer Action")),
+                            )
+                            .into_element(),
+                        _ => view()
+                            .flex_1()
+                            .child(text(format!("Panel {}", panel.id)))
+                            .child(
+                                view()
+                                    .test_id("center-btn")
+                                    .w(px(80.0))
+                                    .h(px(24.0))
+                                    .focusable(true)
+                                    .on_press(|| {})
+                                    .on_focus(move || {
+                                        focused.set("center-btn".into());
+                                        center_btn_focuses.update(|n| *n += 1);
+                                    })
+                                    .child(text("Center Action")),
+                            )
+                            .into_element(),
+                    })
+                    .component_ref(&area)
+                    .size_full(),
+            ),
+        )
+        .child(
+            view()
+                .test_id("open-left")
+                .w(px(80.0))
+                .h(px(24.0))
+                .on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.toggle_dock(DockPlacement::Left);
+                    }
+                })
+                .child(text("Toggle Left")),
+        )
+        .child(text(move || format!("Focused:{}", focused.get())))
+        .child(text(move || format!("DrawerText:[{}]", drawer_text.get())))
+        .child(text(move || {
+            format!("DrawerInputBlurs:{}", drawer_input_blurs.get())
+        }))
+        .child(text(move || {
+            format!("DrawerBtnBlurs:{}", drawer_btn_blurs.get())
+        }))
+        .child(text(move || {
+            format!("CenterBtnFocuses:{}", center_btn_focuses.get())
+        }))
+        .child(text(move || {
+            format!("Prior:{}:{}", prior_focuses.get(), prior_blurs.get())
+        }))
+}
+
+fn start_compact_focus(
+    os: Os,
+    idiom: Idiom,
+) -> (
+    Headless,
+    std::sync::Arc<std::sync::Mutex<Option<nsh_core::NodeId>>>,
+) {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<CompactFocusWorkspace>())
+    };
+    config.environment.os = os;
+    config.environment.idiom = idiom;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let backdrop = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = backdrop.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::AnimationBindings { id, bindings } = item
+                && bindings
+                    .iter()
+                    .any(|(prop, _)| *prop == nsh_core::animation::AnimationProp::Opacity)
+            {
+                *seen.lock().unwrap() = Some(*id);
+            }
+        }
+    });
+    app.wait_for("Tab a").unwrap();
+    (app, backdrop)
+}
+
+#[test]
+fn compact_drawer_returns_focus_to_prior_control_on_macos_pointer_open() {
+    use std::time::Duration;
+
+    let (mut app, backdrop) = start_compact_focus(Os::MacOs, Idiom::Desktop);
+    let prior_btn = app.screen().id("id:prior-btn").unwrap();
+
+    // Focus the prior control outside the drawer before pointer-opening it.
+    app.press_key("tab").unwrap();
+    assert!(app.shows("Focused:prior"));
+    assert!(app.shows("Prior:1:0"));
+
+    // Drawer <Input>: dismiss via Escape, then via backdrop press.
+    for (idx, via_backdrop) in [(1u32, false), (2u32, true)] {
+        app.press("id:open-left").unwrap();
+        app.wait_for("Panel files").unwrap();
+        let backdrop_sel = format!(
+            "view:{}",
+            backdrop
+                .lock()
+                .unwrap()
+                .expect("the compact drawer mounts a backdrop")
+        );
+
+        app.type_text("id:drawer-input", "a").unwrap();
+        assert!(app.shows("Focused:drawer-input"));
+        let expected_text = if idx == 1 {
+            "DrawerText:[a]"
+        } else {
+            "DrawerText:[aa]"
+        };
+        assert!(app.shows(expected_text));
+
+        app.clear_commands();
+        if via_backdrop {
+            app.press_at(&backdrop_sel, point(px(340.0), px(250.0)))
+                .unwrap();
+        } else {
+            app.press_key("escape").unwrap();
+        }
+        app.wait_for_gone("Panel files", Duration::from_secs(5))
+            .unwrap();
+
+        assert!(
+            app.shows(&format!("DrawerInputBlurs:{idx}")),
+            "via_backdrop={via_backdrop}: drawer input must blur on close"
+        );
+        assert!(
+            app.screen()
+                .commands()
+                .contains(&(prior_btn, nsh_core::Command::Focus)),
+            "via_backdrop={via_backdrop}: expected focus back to prior control, got {:?}",
+            app.screen().commands()
+        );
+        assert!(app.shows("Focused:prior"));
+        assert!(app.shows(&format!("Prior:{}:{idx}", idx + 1)));
+
+        // Subsequent typed keys must not enter the hidden drawer input.
+        app.press_key("z").unwrap();
+        assert!(app.shows(expected_text));
+    }
+
+    // Focusable button inside the drawer: dismiss via Escape, then backdrop.
+    for (idx, via_backdrop) in [(1u32, false), (2u32, true)] {
+        app.press("id:open-left").unwrap();
+        app.wait_for("Panel files").unwrap();
+        let backdrop_sel = format!("view:{}", backdrop.lock().unwrap().unwrap());
+
+        app.type_text("id:drawer-input", "").unwrap();
+        app.press_key("tab").unwrap();
+        assert!(app.shows("Focused:drawer-btn"));
+
+        app.clear_commands();
+        if via_backdrop {
+            app.press_at(&backdrop_sel, point(px(340.0), px(250.0)))
+                .unwrap();
+        } else {
+            app.press_key("escape").unwrap();
+        }
+        app.wait_for_gone("Panel files", Duration::from_secs(5))
+            .unwrap();
+
+        assert!(
+            app.shows(&format!("DrawerBtnBlurs:{idx}")),
+            "via_backdrop={via_backdrop}: drawer button must blur on close"
+        );
+        assert!(
+            app.screen()
+                .commands()
+                .contains(&(prior_btn, nsh_core::Command::Focus)),
+            "via_backdrop={via_backdrop}: expected focus back to prior control, got {:?}",
+            app.screen().commands()
+        );
+        assert!(app.shows("Focused:prior"));
+    }
+
+    // Closing while focus is outside the drawer leaves focus untouched.
+    assert!(app.shows("Prior:5:4"));
+    for via_backdrop in [false, true] {
+        app.press("id:open-left").unwrap();
+        app.wait_for("Panel files").unwrap();
+        let backdrop_sel = format!("view:{}", backdrop.lock().unwrap().unwrap());
+
+        app.clear_commands();
+        if via_backdrop {
+            app.press_at(&backdrop_sel, point(px(340.0), px(250.0)))
+                .unwrap();
+        } else {
+            app.press_key("escape").unwrap();
+        }
+        app.wait_for_gone("Panel files", Duration::from_secs(5))
+            .unwrap();
+
+        assert!(
+            app.shows("Prior:5:4"),
+            "via_backdrop={via_backdrop}: outside focus must remain untouched"
+        );
+        assert!(
+            !app.screen().commands().iter().any(|(_, c)| matches!(
+                c,
+                nsh_core::Command::Focus
+                    | nsh_core::Command::FocusInPlace
+                    | nsh_core::Command::Blur
+            )),
+            "via_backdrop={via_backdrop}: unexpected focus command when focus was outside: {:?}",
+            app.screen().commands()
+        );
+    }
+}
+
+#[test]
+fn compact_drawer_moves_focus_to_center_stop_on_windows_and_keyboard_open() {
+    use std::time::Duration;
+
+    for (os, keyboard_open) in [(Os::Windows, false), (Os::Windows, true), (Os::MacOs, true)] {
+        let (mut app, backdrop) = start_compact_focus(os, Idiom::Desktop);
+        let center_tab = app.screen().id("role:tab[Tab a]").unwrap();
+
+        // Drawer <Input>: dismiss via Escape, then via backdrop press.
+        for (idx, via_backdrop) in [(1u32, false), (2u32, true)] {
+            if keyboard_open {
+                app.press_key("f6").unwrap();
+            } else {
+                app.press("id:open-left").unwrap();
+            }
+            app.wait_for("Panel files").unwrap();
+            let backdrop_sel = format!(
+                "view:{}",
+                backdrop
+                    .lock()
+                    .unwrap()
+                    .expect("the compact drawer mounts a backdrop")
+            );
+
+            app.type_text("id:drawer-input", "a").unwrap();
+            assert!(app.shows("Focused:drawer-input"));
+            let expected_text = if idx == 1 {
+                "DrawerText:[a]"
+            } else {
+                "DrawerText:[aa]"
+            };
+            assert!(app.shows(expected_text));
+
+            app.clear_commands();
+            if via_backdrop {
+                app.press_at(&backdrop_sel, point(px(340.0), px(250.0)))
+                    .unwrap();
+            } else {
+                app.press_key("escape").unwrap();
+            }
+            app.wait_for_gone("Panel files", Duration::from_secs(5))
+                .unwrap();
+
+            assert!(
+                app.shows(&format!("DrawerInputBlurs:{idx}")),
+                "{os:?} keyboard_open={keyboard_open} via_backdrop={via_backdrop}: drawer input must blur"
+            );
+            assert!(
+                app.screen()
+                    .commands()
+                    .contains(&(nsh_core::ROOT_ID, nsh_core::Command::Blur)),
+                "{os:?} keyboard_open={keyboard_open} via_backdrop={via_backdrop}: expected ROOT_ID blur, got {:?}",
+                app.screen().commands()
+            );
+            assert!(
+                app.screen()
+                    .commands()
+                    .contains(&(center_tab, nsh_core::Command::Focus)),
+                "{os:?} keyboard_open={keyboard_open} via_backdrop={via_backdrop}: expected center tab focus, got {:?}",
+                app.screen().commands()
+            );
+
+            // Subsequent typed keys must not enter the hidden drawer input.
+            app.press_key("z").unwrap();
+            assert!(app.shows(expected_text));
+
+            // Tab advances from the focused center tab to the center panel button.
+            app.press_key("tab").unwrap();
+            assert!(app.shows("Focused:center-btn"));
+        }
+
+        // Focusable button inside the drawer: dismiss via Escape, then backdrop.
+        for (idx, via_backdrop) in [(1u32, false), (2u32, true)] {
+            if keyboard_open {
+                app.press_key("f6").unwrap();
+            } else {
+                app.press("id:open-left").unwrap();
+            }
+            app.wait_for("Panel files").unwrap();
+            let backdrop_sel = format!("view:{}", backdrop.lock().unwrap().unwrap());
+
+            app.type_text("id:drawer-input", "").unwrap();
+            app.press_key("tab").unwrap();
+            assert!(app.shows("Focused:drawer-btn"));
+
+            app.clear_commands();
+            if via_backdrop {
+                app.press_at(&backdrop_sel, point(px(340.0), px(250.0)))
+                    .unwrap();
+            } else {
+                app.press_key("escape").unwrap();
+            }
+            app.wait_for_gone("Panel files", Duration::from_secs(5))
+                .unwrap();
+
+            assert!(
+                app.shows(&format!("DrawerBtnBlurs:{idx}")),
+                "{os:?} keyboard_open={keyboard_open} via_backdrop={via_backdrop}: drawer button must blur"
+            );
+            assert!(
+                app.screen()
+                    .commands()
+                    .contains(&(center_tab, nsh_core::Command::Focus)),
+                "{os:?} keyboard_open={keyboard_open} via_backdrop={via_backdrop}: expected center tab focus, got {:?}",
+                app.screen().commands()
+            );
+
+            app.press_key("tab").unwrap();
+            assert!(app.shows("Focused:center-btn"));
+        }
+
+        // Closing while focus is outside the drawer leaves focus untouched.
+        app.press_key("f7").unwrap();
+        assert!(app.shows("Focused:prior"));
+        for via_backdrop in [false, true] {
+            if keyboard_open {
+                app.press_key("f6").unwrap();
+            } else {
+                app.press("id:open-left").unwrap();
+            }
+            app.wait_for("Panel files").unwrap();
+            let backdrop_sel = format!("view:{}", backdrop.lock().unwrap().unwrap());
+
+            app.clear_commands();
+            if via_backdrop {
+                app.press_at(&backdrop_sel, point(px(340.0), px(250.0)))
+                    .unwrap();
+            } else {
+                app.press_key("escape").unwrap();
+            }
+            app.wait_for_gone("Panel files", Duration::from_secs(5))
+                .unwrap();
+
+            assert!(
+                !app.screen().commands().iter().any(|(_, c)| matches!(
+                    c,
+                    nsh_core::Command::Focus
+                        | nsh_core::Command::FocusInPlace
+                        | nsh_core::Command::Blur
+                )),
+                "{os:?} keyboard_open={keyboard_open} via_backdrop={via_backdrop}: unexpected focus command when focus was outside: {:?}",
+                app.screen().commands()
+            );
+            if keyboard_open {
+                assert!(app.shows("Prior:1:0"));
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_drawer_blurs_input_without_focusing_center_on_phone() {
+    use std::time::Duration;
+
+    for os in [Os::Ios, Os::Android] {
+        let (mut app, backdrop) = start_compact_focus(os, Idiom::Phone);
+
+        for (idx, via_back) in [(1u32, false), (2u32, true)] {
+            app.press("id:open-left").unwrap();
+            app.wait_for("Panel files").unwrap();
+            let backdrop_sel = format!(
+                "view:{}",
+                backdrop
+                    .lock()
+                    .unwrap()
+                    .expect("the compact drawer mounts a backdrop")
+            );
+
+            // Software keyboard visible: typing stays in touch modality rather
+            // than switching to a hardware keyboard.
+            app.set_environment("keyboard-up", |e| {
+                e.keyboard_height = px(300.0);
+            })
+            .unwrap();
+            app.type_text("id:drawer-input", "a").unwrap();
+            assert!(app.shows("Focused:drawer-input"));
+            let expected_text = if idx == 1 {
+                "DrawerText:[a]"
+            } else {
+                "DrawerText:[aa]"
+            };
+            assert!(app.shows(expected_text));
+
+            app.clear_commands();
+            if via_back {
+                app.back().unwrap();
+            } else {
+                app.press_at(&backdrop_sel, point(px(340.0), px(250.0)))
+                    .unwrap();
+            }
+            app.wait_for_gone("Panel files", Duration::from_secs(5))
+                .unwrap();
+
+            assert!(
+                app.shows(&format!("DrawerInputBlurs:{idx}")),
+                "{os:?} via_back={via_back}: drawer input must blur on close"
+            );
+            assert!(
+                app.screen()
+                    .commands()
+                    .iter()
+                    .any(|(_, c)| matches!(c, nsh_core::Command::Blur)),
+                "{os:?} via_back={via_back}: expected Command::Blur, got {:?}",
+                app.screen().commands()
+            );
+            assert!(
+                !app.screen().commands().iter().any(|(_, c)| matches!(
+                    c,
+                    nsh_core::Command::Focus | nsh_core::Command::FocusInPlace
+                )),
+                "{os:?} via_back={via_back}: phone close must not focus a center control, got {:?}",
+                app.screen().commands()
+            );
+            assert!(app.shows("CenterBtnFocuses:0"));
+            assert!(app.shows("Prior:0:0"));
+
+            // Subsequent typed text must not enter the hidden drawer input.
+            app.press_char("z").unwrap();
+            assert!(app.shows(expected_text));
+
+            app.set_environment("keyboard-down", |e| {
+                e.keyboard_height = Points::ZERO;
+            })
+            .unwrap();
+        }
+    }
+}

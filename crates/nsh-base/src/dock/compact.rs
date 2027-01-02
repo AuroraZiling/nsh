@@ -192,11 +192,45 @@ fn drawer(a: AreaCx, placement: DockPlacement) -> AnyElement {
                 DockPlacement::Right => Placement::Right,
                 _ => Placement::Bottom,
             };
-            let motion = SheetMotion::new(
-                move || info.with(|i| i.as_ref().is_some_and(|i| i.open)),
-                move || side,
-            )
-            .keeping_panel();
+            let is_open = move || info.with(|i| i.as_ref().is_some_and(|i| i.open));
+            let panel_ref = element_ref();
+            // Note the keyboard focus as the drawer opens so a pointer-opened
+            // drawer on macOS/iOS returns focus where it was rather than
+            // moving it to the center stop.
+            let pointer_origin = stored(false);
+            {
+                let was = stored(false);
+                effect(move || {
+                    let now = is_open();
+                    if !was.replace(now) && now {
+                        untracked(|| {
+                            let leaves = matches!(
+                                nsh_core::element::os(),
+                                nsh_core::platform::Os::MacOs | nsh_core::platform::Os::Ios
+                            ) && nsh_core::element::input_modality()
+                                == Some(nsh_core::platform::InputModality::Pointer);
+                            pointer_origin.replace(leaves);
+                            a.me.focus_back_origin();
+                        });
+                    }
+                });
+            }
+            // Release or return keyboard focus as the drawer closes while focus
+            // is inside it, before the panel finishes sliding out.
+            crate::popup::focus_back_on_close(panel_ref, is_open, move |inside| {
+                if !inside {
+                    return;
+                }
+                if pointer_origin.replace(false) {
+                    a.me.focus_back(panel_ref);
+                } else if crate::popup::gives_focus_back() {
+                    nsh_core::element::dismiss_keyboard();
+                    a.me.focus_past(panel_ref, true);
+                } else {
+                    nsh_core::element::dismiss_keyboard();
+                }
+            });
+            let motion = SheetMotion::new(is_open, move || side).keeping_panel();
             let close = move || {
                 a.set_dock_open(placement, false);
             };
@@ -219,6 +253,7 @@ fn drawer(a: AreaCx, placement: DockPlacement) -> AnyElement {
                 .inline_style(a.props.backdrop_style)
                 .on_press(close);
             let panel = overlay()
+                .element_ref(&panel_ref)
                 .flex_col()
                 // Above the keyboard, as a sheet. The bottom sheet the
                 // keyboard lifts stays below the status bar, however tall
@@ -266,7 +301,7 @@ fn drawer(a: AreaCx, placement: DockPlacement) -> AnyElement {
                     false => close(),
                 })
                 // On its way out, Escape and back go to what is under it.
-                .closing(move || !info.with(|i| i.as_ref().is_some_and(|i| i.open)));
+                .closing(move || !is_open());
             let header = dynamic(move || {
                 let info = info.get()?;
                 a.props

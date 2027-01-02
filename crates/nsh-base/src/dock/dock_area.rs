@@ -815,7 +815,7 @@ pub(crate) struct AreaCx {
     pub(crate) insets: Signal<Edges<Points>>,
     /// The area's view, and whether it lays out right to left
     /// ([`AreaCx::is_rtl`]).
-    me: ElementRef,
+    pub(super) me: ElementRef,
     rtl: ReadSignal<Option<bool>>,
     dock_drag: Signal<Option<DockDrag>>,
     /// Bumped each time the drop indicator's or the insertion line's
