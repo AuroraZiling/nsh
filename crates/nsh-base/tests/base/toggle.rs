@@ -666,3 +666,71 @@ fn local_rtl_vertical_toggle_group_keeps_up_and_down_and_ignores_left_and_right(
     app.press_key("space").unwrap();
     app.wait_for("text:local-marks:Italic,Underline").unwrap();
 }
+
+/// A standalone toggle group whose items can be disabled while focused via
+/// shortcuts `1` (Italic) and `3` (Underline); Italic starts pressed.
+#[component]
+fn DisablingToggles() -> impl IntoElement {
+    let marks = signal([false, true, false, false]);
+    let disabled = signal([false; 4]);
+    let changes = signal(0u32);
+    on_key("1", move |_| disabled.update(|d| d[1] = true));
+    on_key("3", move |_| disabled.update(|d| d[3] = true));
+    view()
+        .child(toggle_group().flex_row().children((0..4).map(move |i| {
+            toggle()
+                .pressed(move || marks.get()[i])
+                .disabled(move || disabled.get()[i])
+                .accessibility_label(MARKS[i])
+                .on_change(move |next: &bool| {
+                    changes.update(|n| *n += 1);
+                    marks.update(|m| m[i] = *next);
+                })
+                .child(text(&MARKS[i][..1]))
+        })))
+        .child(text(move || {
+            let on: Vec<_> = (0..4)
+                .filter(|&i| marks.get()[i])
+                .map(|i| MARKS[i])
+                .collect();
+            format!(
+                "marks:{}",
+                if on.is_empty() {
+                    "none".into()
+                } else {
+                    on.join(",")
+                }
+            )
+        }))
+        .child(text(move || format!("changes:{}", changes.get())))
+}
+
+#[test]
+fn a_focused_toggle_becoming_disabled_moves_focus_to_the_adjacent_enabled_toggle_without_toggling_it()
+ {
+    let mut app = start::<DisablingToggles>();
+    app.press_key("tab").unwrap();
+    // Disabling focused Italic moves focus to Strikethrough without toggling it.
+    app.press_key("1").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:marks:Italic").unwrap();
+    app.wait_for("text:changes:0").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:marks:Italic,Strikethrough").unwrap();
+    app.wait_for("text:changes:1").unwrap();
+    // Move to the last toggle (Underline) and disable it: focus moves back to
+    // Strikethrough without toggling it.
+    app.press_key("right").unwrap();
+    app.press_key("3").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:marks:Italic,Strikethrough").unwrap();
+    app.wait_for("text:changes:1").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:marks:Italic").unwrap();
+    app.wait_for("text:changes:2").unwrap();
+    // Left skips disabled Italic and reaches Bold.
+    app.press_key("left").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:marks:Bold,Italic").unwrap();
+    app.wait_for("text:changes:3").unwrap();
+}

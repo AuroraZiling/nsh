@@ -881,3 +881,54 @@ fn local_rtl_vertical_toolbar_keeps_up_and_down_and_ignores_left_and_right() {
     app.press_key("up").unwrap();
     press_focused(&mut app, "Undo");
 }
+
+/// A toolbar whose keyed buttons can be removed while focused via shortcuts
+/// `1` (Copy) and `3` (Delete).
+#[component]
+fn RemovableToolbar() -> impl IntoElement {
+    let items = signal(vec!["Cut", "Copy", "Paste", "Delete"]);
+    let pressed = signal(SharedString::from("none"));
+    on_key("1", move |_| {
+        items.update(|list| list.retain(|&n| n != "Copy"))
+    });
+    on_key("3", move |_| {
+        items.update(|list| list.retain(|&n| n != "Delete"))
+    });
+    view()
+        .child(
+            button()
+                .accessibility_label("Before")
+                .on_press(move || pressed.set("Before".into()))
+                .child(text("Before")),
+        )
+        .child(toolbar().accessibility_label("Edit").child(each(
+            move || items.get(),
+            |name| *name,
+            move |name, _| {
+                let name = name.get_untracked();
+                button()
+                    .accessibility_label(name)
+                    .on_press(move || pressed.set(name.into()))
+                    .child(text(name))
+            },
+        )))
+        .child(text(move || format!("pressed:{}", pressed.get())))
+}
+
+#[test]
+fn removing_a_focused_item_moves_focus_to_the_adjacent_enabled_item() {
+    let mut app = start::<RemovableToolbar>();
+    enter(&mut app);
+    // Cut → Copy, then remove Copy: focus moves on to Paste without pressing it.
+    app.press_key("right").unwrap();
+    app.press_key("1").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:pressed:none").unwrap();
+    press_focused(&mut app, "Paste");
+    // Move to the last item (Delete) and remove it: focus moves back to Paste.
+    app.press_key("right").unwrap();
+    app.press_key("3").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.press_key("left").unwrap();
+    press_focused(&mut app, "Cut");
+}

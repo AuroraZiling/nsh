@@ -18,9 +18,10 @@
 //! only moves). In a right-to-left layout the row runs from the right, so
 //! Left and Right trade places (Left the next item), as the patterns say;
 //! Up and Down keep theirs. Disabled items are skipped, as they are no
-//! stops; on a toolbar, the item the focus is on becoming disabled gives it
-//! to the next enabled item, else the one before, as the platforms take it
-//! away from a view that is no stop. The items are in the tree's order:
+//! stops; in any group, when the item the focus is on becomes disabled or
+//! leaves the tree, it hands the focus to the next enabled item, else the
+//! one before, without activating it, as the platforms take the focus away
+//! from a view that is gone or no stop. The items are in the tree's order:
 //! components render in the order the core makes them (an item inside a
 //! toolbar's group, or a popover's trigger, renders after the toolbar's
 //! later children), so the group asks the core to put them in order as they
@@ -175,6 +176,9 @@ struct Inner {
     focus: Signal<Option<u64>>,
     /// The item the keyboard focus was on last.
     last: Signal<Option<u64>>,
+    /// Tree-order index where the previously focused item departed (unmounted
+    /// or left the tree), consumed by the recovery effect.
+    departed_at: Rc<Cell<Option<usize>>>,
     /// Puts the items in the tree's order as they come.
     order: OrderWatch,
 }
@@ -186,6 +190,7 @@ impl Roving {
         let changed = signal(0u64);
         let focus = signal(None::<u64>);
         let last = signal(None::<u64>);
+        let departed_at = Rc::new(Cell::new(None::<usize>));
         let toolbar = matches!(pattern, Pattern::Toolbar(_));
         let stop = {
             let items = items.clone();
@@ -240,21 +245,24 @@ impl Roving {
                 });
             });
         }
-        // A toolbar's item the focus is on that becomes disabled (Redo once
-        // nothing is left to redo) is no stop, and the platforms take the
-        // focus away from it: it goes on to the next enabled item, else the
-        // one before, so the keys stay in the toolbar. Nothing is pressed.
-        if toolbar {
+        // An item the focus is on that becomes disabled (Redo once nothing is
+        // left to redo, a disabled tab/radio/toggle) or leaves the tree is no
+        // stop, and the platforms take the focus away from it: it goes on to
+        // the next enabled item, else the one before, so the keys stay in the
+        // group. Nothing is activated.
+        {
             let items = items.clone();
+            let departed_at = departed_at.clone();
             effect(move || {
                 changed.get();
-                let Some(key) = focus.get() else { return };
-                let next = {
+                let next = if let Some(key) = focus.get() {
                     let items = items.borrow();
                     let Some(at) = items.iter().position(|i| i.key == key) else {
+                        departed_at.set(None);
                         return;
                     };
                     if !items[at].is_disabled() {
+                        departed_at.set(None);
                         return;
                     }
                     items[at + 1..]
@@ -262,22 +270,36 @@ impl Roving {
                         .chain(items[..at].iter().rev())
                         .find(|i| !i.is_disabled())
                         .map(|i| (i.key, i.node))
+                } else if let Some(at) = departed_at.take() {
+                    let items = items.borrow();
+                    let pivot = at.min(items.len());
+                    items[pivot..]
+                        .iter()
+                        .chain(items[..pivot].iter().rev())
+                        .find(|i| !i.is_disabled())
+                        .map(|i| (i.key, i.node))
+                } else {
+                    return;
                 };
-                let Some((key, node)) = next else { return };
+                let Some((next_key, next_node)) = next else {
+                    return;
+                };
+                departed_at.set(None);
                 // The stop first, so `focus()` finds the item focusable.
                 // A deliberate step (the platforms move the focus off a
-                // disabled item), not a value that follows another.
+                // disabled or departed item), not a value that follows another.
                 untracked(|| {
                     batch(|| {
-                        focus.set(Some(key));
-                        last.set(Some(key));
+                        focus.set(Some(next_key));
+                        last.set(Some(next_key));
                     })
                 });
-                node.focus();
+                next_node.focus();
             });
         }
         let order = {
             let (listed, sorted) = (items.clone(), items.clone());
+            let departed = departed_at.clone();
             watch_placement(
                 move || listed.borrow().iter().map(|i| i.node).collect(),
                 move |order, away| {
@@ -297,11 +319,14 @@ impl Roving {
                         let mut taken: Vec<Option<Item>> = items.drain(..).map(Some).collect();
                         items.extend(order.iter().filter_map(|&i| taken[i].take()));
                         let focused = focus.get_untracked();
-                        items.iter().any(|i| i.away && Some(i.key) == focused)
+                        items.iter().position(|i| i.away && Some(i.key) == focused)
                     };
+                    if let Some(at) = left {
+                        departed.set(Some(at));
+                    }
                     batch(|| {
                         // A view taken away hears no blur.
-                        if left {
+                        if left.is_some() {
                             focus.set(None);
                         }
                         changed.update(|n| *n += 1);
@@ -316,6 +341,7 @@ impl Roving {
             changed,
             focus,
             last,
+            departed_at,
             order,
         }));
         let focused = computed(move || focus.get().is_some());
@@ -391,9 +417,24 @@ impl Roving {
         self.0.order.invalidate();
         let inner = self.0.clone();
         cleanup(move || {
-            inner.items.borrow_mut().retain(|i| i.key != key);
+            let removed_ix = {
+                let mut items = inner.items.borrow_mut();
+                let removed_ix = items.iter().position(|i| i.key == key);
+                if let Some(ix) = removed_ix {
+                    if let Some(prev) = inner.departed_at.get()
+                        && ix < prev
+                    {
+                        inner.departed_at.set(Some(prev - 1));
+                    }
+                    items.remove(ix);
+                }
+                removed_ix
+            };
             // The group may be ending too: its signals may be gone.
-            if inner.focus.try_get() == Some(Some(key)) {
+            if let Some(ix) = removed_ix
+                && inner.focus.try_get() == Some(Some(key))
+            {
+                inner.departed_at.set(Some(ix));
                 inner.focus.try_set(None);
             }
             if let Some(n) = inner.changed.try_get() {
@@ -405,6 +446,7 @@ impl Roving {
             is_stop,
             focus: self.0.focus,
             last: self.0.last,
+            departed_at: self.0.departed_at.clone(),
         }
     }
 
@@ -446,6 +488,7 @@ impl Roving {
             (item.key, item.node, item.activate.clone())
         };
         let (key, node, activate) = target;
+        self.0.departed_at.set(None);
         // The stop first, so `focus()` (sent after the batch's other
         // changes) finds the item focusable.
         batch(|| {
@@ -459,12 +502,13 @@ impl Roving {
 
 /// An item's side of its group: whether it is the stop, and the focus it
 /// reports.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Member {
     key: u64,
     is_stop: Signal<bool>,
     focus: Signal<Option<u64>>,
     last: Signal<Option<u64>>,
+    departed_at: Rc<Cell<Option<usize>>>,
 }
 
 impl Member {
@@ -476,6 +520,7 @@ impl Member {
 
     /// The keyboard focus reached the item.
     pub(crate) fn focused(&self) {
+        self.departed_at.set(None);
         batch(|| {
             self.focus.try_set(Some(self.key));
             self.last.try_set(Some(self.key));
@@ -486,6 +531,7 @@ impl Member {
     /// another of the group).
     pub(crate) fn blurred(&self) {
         if self.focus.try_get() == Some(Some(self.key)) {
+            self.departed_at.set(None);
             self.focus.try_set(None);
         }
     }
@@ -497,10 +543,12 @@ impl Member {
 pub(crate) fn member<V: Interactive>(view: V, node: &ElementRef, member: Option<Member>) -> V {
     let view = view.element_ref(node);
     match member {
-        Some(m) => view
-            .focusable(move || m.is_stop())
-            .on_focus(move || m.focused())
-            .on_blur(move || m.blurred()),
+        Some(m) => {
+            let (stop, focused, blurred) = (m.clone(), m.clone(), m);
+            view.focusable(move || stop.is_stop())
+                .on_focus(move || focused.focused())
+                .on_blur(move || blurred.blurred())
+        }
         None => view,
     }
 }

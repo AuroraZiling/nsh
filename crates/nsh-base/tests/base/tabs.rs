@@ -21,8 +21,8 @@ use std::sync::{
 
 use nsh_base::{tab, tabs};
 use nsh_core::{
-    Color, EventKind, LayoutCurve, MountItem, NodeId, Size, element::Spring, geometry::Axis,
-    platform::Os, prelude::*,
+    Color, Command, EventKind, LayoutCurve, MountItem, NodeId, Size, element::Spring,
+    geometry::Axis, platform::Os, prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -1201,4 +1201,200 @@ fn a_tab_asks_for_a_press_going_down_and_up_only_when_the_app_hears_them() {
     assert_eq!(*asked.lock().unwrap(), [(true, true)]);
     app.press("text:Plain").unwrap();
     app.wait_for("text:4 / 1 / 1").unwrap();
+}
+
+/// Four tabs whose disabled flags can be flipped while focused via shortcuts
+/// `0`..=`3`; the second starts selected.
+#[component]
+fn DisablingTabs() -> impl IntoElement {
+    let selected = signal(1usize);
+    let disabled = signal([false; 4]);
+    let presses = signal(0u32);
+    for (key, idx) in [("0", 0), ("1", 1), ("2", 2), ("3", 3)] {
+        on_key(key, move |_| disabled.update(|d| d[idx] = true));
+    }
+    view()
+        .child(tabs().flex_row().children((0..4).map(move |i| {
+            tab()
+                .selected(move || selected.get() == i)
+                .disabled(move || disabled.get()[i])
+                .on_press(move |_: &()| {
+                    presses.update(|n| *n += 1);
+                    selected.set(i);
+                })
+                .child(text(NAMES[i]))
+        })))
+        .child(text(move || format!("selected:{}", NAMES[selected.get()])))
+        .child(text(move || format!("presses:{}", presses.get())))
+}
+
+#[test]
+fn a_focused_tab_becoming_disabled_moves_focus_to_the_adjacent_enabled_tab_without_selecting_it() {
+    let mut app = start::<DisablingTabs>();
+    app.press_key("tab").unwrap();
+    // Disabling the focused tab (Two) moves keyboard focus to Three without
+    // changing the active tab selection.
+    app.press_key("1").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    app.wait_for("text:selected:Two").unwrap();
+    app.wait_for("text:presses:0").unwrap();
+    // Arrow roving continues from Three: Right selects Four.
+    app.press_key("right").unwrap();
+    app.wait_for("text:selected:Four").unwrap();
+    app.wait_for("text:presses:1").unwrap();
+    // Disabling the last tab (Four) moves focus back to Three without
+    // changing selection.
+    app.press_key("3").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    app.wait_for("text:selected:Four").unwrap();
+    app.wait_for("text:presses:1").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    app.wait_for("text:presses:2").unwrap();
+    // Arrow roving skips disabled Two and reaches One.
+    app.press_key("left").unwrap();
+    app.wait_for("text:selected:One").unwrap();
+    app.wait_for("text:presses:3").unwrap();
+    // Disabling every remaining tab leaves no enabled stop and emits no error.
+    app.press_key("2").unwrap();
+    app.press_key("0").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    app.press_key("right").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    app.wait_for("text:selected:One").unwrap();
+    app.wait_for("text:presses:3").unwrap();
+}
+
+/// Five closable tabs backed by a keyed list: `1` closes Two, `4` closes Five,
+/// and `b` closes One and Three together in one batch.
+#[component]
+fn ClosableTabs() -> impl IntoElement {
+    let items = signal(vec![0usize, 1, 2, 3, 4]);
+    let selected = signal(1usize);
+    let presses = signal(0u32);
+    on_key("1", move |_| {
+        items.update(|list| list.retain(|&id| id != 1))
+    });
+    on_key("4", move |_| {
+        items.update(|list| list.retain(|&id| id != 4))
+    });
+    on_key("b", move |_| {
+        items.update(|list| list.retain(|&id| id != 0 && id != 2))
+    });
+    view()
+        .child(tabs().flex_row().child(each(
+            move || items.get(),
+            |id| *id,
+            move |id, _| {
+                let i = id.get_untracked();
+                tab()
+                    .selected(move || selected.get() == i)
+                    .on_press(move |_: &()| {
+                        presses.update(|n| *n += 1);
+                        selected.set(i);
+                    })
+                    .child(text(NAMES[i]))
+            },
+        )))
+        .child(text(move || format!("selected:{}", NAMES[selected.get()])))
+        .child(text(move || format!("presses:{}", presses.get())))
+}
+
+#[test]
+fn closing_a_focused_tab_moves_focus_to_the_adjacent_enabled_tab() {
+    let mut app = start::<ClosableTabs>();
+    app.press_key("tab").unwrap();
+    // Closing focused Two moves focus to Three without activating it.
+    app.press_key("1").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    app.wait_for("text:selected:Two").unwrap();
+    app.wait_for("text:presses:0").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    app.wait_for("text:presses:1").unwrap();
+    // Closing One (before Three) and focused Three together shifts the
+    // departure index so focus lands on Four (the next tab after Three).
+    app.press_key("b").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    app.wait_for("text:presses:1").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:selected:Four").unwrap();
+    app.wait_for("text:presses:2").unwrap();
+    // Move to the last tab (Five) and close it: focus moves back to Four.
+    app.press_key("right").unwrap();
+    app.wait_for("text:selected:Five").unwrap();
+    app.wait_for("text:presses:3").unwrap();
+    app.press_key("4").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    app.wait_for("text:selected:Five").unwrap();
+    app.wait_for("text:presses:3").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:selected:Four").unwrap();
+    app.wait_for("text:presses:4").unwrap();
+}
+
+/// A tab list that unmounts as a whole when `u` is pressed.
+#[component]
+fn MountableTabs() -> impl IntoElement {
+    let shown = signal(true);
+    let selected = signal(0usize);
+    on_key("u", move |_| shown.set(false));
+    view()
+        .child(when(
+            move || shown.get(),
+            move || {
+                tabs()
+                    .flex_row()
+                    .child(
+                        tab()
+                            .selected(move || selected.get() == 0)
+                            .on_press(move |_: &()| selected.set(0))
+                            .child(text("One")),
+                    )
+                    .child(
+                        tab()
+                            .selected(move || selected.get() == 1)
+                            .on_press(move |_: &()| selected.set(1))
+                            .child(text("Two")),
+                    )
+            },
+        ))
+        .child(text(move || format!("shown:{}", shown.get())))
+}
+
+#[test]
+fn unmounting_a_focused_tabs_group_emits_no_stray_focus_command() {
+    let mut app = start::<MountableTabs>();
+    let focus_commands = Arc::new(AtomicUsize::new(0));
+    let seen = focus_commands.clone();
+    app.observe(move |_, batch| {
+        seen.fetch_add(
+            batch
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item,
+                        MountItem::Command {
+                            command: Command::Focus,
+                            ..
+                        }
+                    )
+                })
+                .count(),
+            Ordering::Relaxed,
+        );
+    });
+    app.press_key("tab").unwrap();
+    app.idle(std::time::Duration::from_millis(50)).unwrap();
+    focus_commands.store(0, Ordering::Relaxed);
+    app.press_key("u").unwrap();
+    app.wait_for("text:shown:false").unwrap();
+    app.idle(std::time::Duration::from_millis(50)).unwrap();
+    assert_eq!(
+        focus_commands.load(Ordering::Relaxed),
+        0,
+        "unmounting the whole tab list emits no stray Command::Focus"
+    );
 }

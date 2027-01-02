@@ -770,3 +770,55 @@ fn local_rtl_vertical_radio_group_keeps_up_and_down_and_ignores_left_and_right()
     app.press_key("up").unwrap();
     app.wait_for("text:plan:Free").unwrap();
 }
+
+/// Four plans whose disabled flags can be flipped while focused via shortcuts
+/// `1` (Plus) and `3` (Enterprise); Plus starts checked.
+#[component]
+fn DisablingPlans() -> impl IntoElement {
+    let plan = signal(Some(1usize));
+    let disabled = signal([false; 4]);
+    let changes = signal(0u32);
+    on_key("1", move |_| disabled.update(|d| d[1] = true));
+    on_key("3", move |_| disabled.update(|d| d[3] = true));
+    view()
+        .child(radio_group().children((0..4).map(move |i| {
+            radio()
+                .checked(move || plan.get() == Some(i))
+                .disabled(move || disabled.get()[i])
+                .on_change(move |checked: &bool| {
+                    assert!(*checked, "a radio asks to be checked");
+                    changes.update(|n| *n += 1);
+                    plan.set(Some(i));
+                })
+                .child(text(PLANS[i]))
+        })))
+        .child(text(move || {
+            format!("plan:{}", plan.get().map_or("none", |i| PLANS[i]))
+        }))
+        .child(text(move || format!("changes:{}", changes.get())))
+}
+
+#[test]
+fn a_focused_radio_becoming_disabled_moves_focus_to_the_adjacent_enabled_radio_without_checking_it()
+{
+    let mut app = start::<DisablingPlans>();
+    app.press_key("tab").unwrap();
+    // Disabling focused Plus moves focus to Team without checking Team.
+    app.press_key("1").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    app.wait_for("text:changes:0").unwrap();
+    // Arrow roving continues from Team: Down moves to Enterprise and checks it.
+    app.press_key("down").unwrap();
+    app.wait_for("text:plan:Enterprise").unwrap();
+    app.wait_for("text:changes:1").unwrap();
+    // Disabling the last radio (Enterprise) moves focus back to Team without
+    // changing the checked radio.
+    app.press_key("3").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:plan:Enterprise").unwrap();
+    app.wait_for("text:changes:1").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:plan:Team").unwrap();
+    app.wait_for("text:changes:2").unwrap();
+}
