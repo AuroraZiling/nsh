@@ -12,9 +12,12 @@ use std::{
 };
 
 use chrono::NaiveTime;
-use nsh_base::{HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision, time_field};
+use nsh_base::{HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision, dialog, time_field};
 use nsh_core::{
-    Command, MountItem, NodeId, PayloadValue, Size, keymap::When, platform::Os, prelude::*,
+    Command, MountItem, NodeId, PayloadValue, Size,
+    keymap::{Key, Keymap, When},
+    platform::Os,
+    prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
@@ -122,6 +125,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
 struct App {
     app: Headless,
     opacities: Arc<Mutex<HashMap<NodeId, f32>>>,
+    input_values: Arc<Mutex<Vec<(NodeId, String)>>>,
+    keymap_updates: Arc<Mutex<usize>>,
 }
 
 impl std::ops::Deref for App {
@@ -148,16 +153,34 @@ fn start(props: HarnessProps) -> App {
     let mut app = Headless::start(config).expect("the engine starts");
     let opacities = Arc::new(Mutex::new(HashMap::new()));
     let into = opacities.clone();
+    let input_values = Arc::new(Mutex::new(Vec::new()));
+    let values = input_values.clone();
+    let keymap_updates = Arc::new(Mutex::new(0usize));
+    let keymaps = keymap_updates.clone();
     app.observe(move |_, batch| {
         for item in &batch.items {
-            if let MountItem::ViewStyle { id, style } = item {
-                into.lock().unwrap().insert(*id, style.opacity);
+            match item {
+                MountItem::ViewStyle { id, style } => {
+                    into.lock().unwrap().insert(*id, style.opacity);
+                }
+                MountItem::InputValue { id, text, .. } => {
+                    values.lock().unwrap().push((*id, text.clone()));
+                }
+                MountItem::Keymap(_) => {
+                    *keymaps.lock().unwrap() += 1;
+                }
+                _ => {}
             }
         }
     });
     app.first_render().unwrap();
     app.wait_for("text:09").unwrap();
-    App { app, opacities }
+    App {
+        app,
+        opacities,
+        input_values,
+        keymap_updates,
+    }
 }
 
 /// Whether the segment showing `label` is the selected one.
@@ -1168,4 +1191,394 @@ fn bounded_steps_across_midnight_and_edge_minutes_land_on_the_bound() {
     max_edge.press_key("up").unwrap();
     max_edge.wait_for("text:30").unwrap();
     assert_eq!(log(&max_edge), "17:59:30");
+}
+
+fn send_composition(app: &Headless, id: NodeId, composing: bool, text: &str) {
+    app.engine().control().dispatch_event(
+        id,
+        EventKind::CompositionChange,
+        EventPayload::Map(vec![
+            ("composing", PayloadValue::Bool(composing)),
+            ("text", PayloadValue::Str(text.to_owned())),
+        ]),
+    );
+}
+
+fn send_change_text(app: &Headless, id: NodeId, text: &str, count: u32) {
+    app.engine().control().dispatch_event(
+        id,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: text.to_owned(),
+            count,
+        },
+    );
+}
+
+fn send_selection(app: &Headless, id: NodeId, start: u32, end: u32) {
+    app.engine().control().dispatch_event(
+        id,
+        EventKind::SelectionChange,
+        EventPayload::Map(vec![
+            ("start", PayloadValue::Number(f64::from(start))),
+            ("end", PayloadValue::Number(f64::from(end))),
+        ]),
+    );
+}
+
+fn selection_commands_since(app: &Headless, id: NodeId, from: usize) -> Vec<Command> {
+    app.screen().commands()[from..]
+        .iter()
+        .filter(|(node, cmd)| *node == id && matches!(cmd, Command::SetSelection { .. }))
+        .map(|(_, cmd)| cmd.clone())
+        .collect()
+}
+
+fn input_values_for(values: &Mutex<Vec<(NodeId, String)>>, id: NodeId) -> Vec<String> {
+    values
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(node, _)| *node == id)
+        .map(|(_, text)| text.clone())
+        .collect()
+}
+
+#[test]
+fn period_segment_ime_composition_holds_cancels_and_commits() {
+    let mut app = start(HarnessProps {
+        h12: true,
+        ..props()
+    });
+    see(&mut app, "AM");
+    app.press("text:AM").unwrap();
+    see(&mut app, "AM^");
+    let field_id = app.screen().id("label:Start time").unwrap();
+    let end = "09:30 AM".encode_utf16().count() as u32;
+
+    // Preedit "p" and "xia" with ChangeText + SelectionChange must hold AM/PM
+    // unchanged, emit no InputValue write, emit no SetSelection, and cause no
+    // MountItem::Keymap churn.
+    app.input_values.lock().unwrap().clear();
+    *app.keymap_updates.lock().unwrap() = 0;
+    let before = app.screen().commands().len();
+    send_composition(&app, field_id, true, "p");
+    send_change_text(&app, field_id, "09:30 AMp", 1);
+    send_selection(&app, field_id, end, end + 1);
+    app.idle(Duration::from_millis(50)).unwrap();
+    see(&mut app, "AM^");
+    assert_eq!(log(&app), "");
+    assert!(
+        input_values_for(&app.input_values, field_id).is_empty(),
+        "field value written during preedit `p`: {:?}",
+        input_values_for(&app.input_values, field_id)
+    );
+    assert!(
+        selection_commands_since(&app, field_id, before).is_empty(),
+        "selection clobbered during preedit `p`"
+    );
+
+    send_composition(&app, field_id, true, "xia");
+    send_change_text(&app, field_id, "09:30 AMxia", 2);
+    send_selection(&app, field_id, end, end + 3);
+    app.idle(Duration::from_millis(50)).unwrap();
+    see(&mut app, "AM^");
+    assert_eq!(log(&app), "");
+    assert!(
+        input_values_for(&app.input_values, field_id).is_empty(),
+        "field value written during preedit `xia`: {:?}",
+        input_values_for(&app.input_values, field_id)
+    );
+    assert!(
+        selection_commands_since(&app, field_id, before).is_empty(),
+        "selection clobbered during preedit `xia`"
+    );
+    assert_eq!(
+        *app.keymap_updates.lock().unwrap(),
+        0,
+        "composition must not churn keymap bindings"
+    );
+
+    // Cancelling back to the base text keeps AM unchanged and restores the
+    // caret without writing InputValue or clearing the segment.
+    send_change_text(&app, field_id, "09:30 AM", 3);
+    send_selection(&app, field_id, 0, 0);
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(
+        selection_commands_since(&app, field_id, before).is_empty(),
+        "selection clobbered before cancel end"
+    );
+    send_composition(&app, field_id, false, "");
+    app.idle(Duration::from_millis(50)).unwrap();
+    see(&mut app, "AM^");
+    assert_eq!(log(&app), "");
+    assert!(
+        input_values_for(&app.input_values, field_id).is_empty(),
+        "cancelling back to base text wrote InputValue: {:?}",
+        input_values_for(&app.input_values, field_id)
+    );
+    assert!(
+        selection_commands_since(&app, field_id, before)
+            .contains(&Command::SetSelection { start: end, end }),
+        "caret was not restored on preedit cancel: {:?}",
+        selection_commands_since(&app, field_id, before)
+    );
+
+    // Cancelling without ChangeText preedit also restores the caret and keeps AM.
+    let before = app.screen().commands().len();
+    send_composition(&app, field_id, true, "xia");
+    send_selection(&app, field_id, 0, 3);
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(selection_commands_since(&app, field_id, before).is_empty());
+    send_composition(&app, field_id, false, "");
+    app.idle(Duration::from_millis(50)).unwrap();
+    see(&mut app, "AM^");
+    assert_eq!(log(&app), "");
+    assert!(
+        selection_commands_since(&app, field_id, before)
+            .contains(&Command::SetSelection { start: end, end }),
+        "caret was not restored on empty cancel: {:?}",
+        selection_commands_since(&app, field_id, before)
+    );
+    assert_eq!(*app.keymap_updates.lock().unwrap(), 0);
+
+    // Committing "p" flips AM to PM once.
+    app.compose("label:Start time", "p").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, "PM^");
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "21:30:00");
+    assert_eq!(
+        app.screen().input_field_text("label:Start time").unwrap(),
+        Some("09:30 PM")
+    );
+
+    // Committing rejected CJK "下午" restores the shown text and caret
+    // without flipping PM.
+    app.input_values.lock().unwrap().clear();
+    let before = app.screen().commands().len();
+    app.compose("label:Start time", "下午").unwrap();
+    app.press_key("enter").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    see(&mut app, "PM^");
+    assert_eq!(log(&app), "21:30:00");
+    assert_eq!(
+        app.screen().input_field_text("label:Start time").unwrap(),
+        Some("09:30 PM")
+    );
+    assert_eq!(input_values_for(&app.input_values, field_id), ["09:30 PM"]);
+    assert!(
+        selection_commands_since(&app, field_id, before)
+            .contains(&Command::SetSelection { start: end, end }),
+        "caret was not restored after rejected CJK commit: {:?}",
+        selection_commands_since(&app, field_id, before)
+    );
+}
+
+#[component]
+fn TimeFieldWithOtherInput() -> impl IntoElement {
+    let changes = signal(Vec::<String>::new());
+    view()
+        .child(
+            time_field()
+                .accessibility_label("Start time")
+                .default_value(at(9, 30).unwrap())
+                .w(px(200.0))
+                .h(px(30.0))
+                .on_change(move |t: &TimeOfDay| {
+                    changes.update(|l| l.push(t.0.format("%H:%M:%S").to_string()));
+                }),
+        )
+        .child(
+            nsh_core::element::input()
+                .test_id("other")
+                .w(px(100.0))
+                .h(px(30.0)),
+        )
+        .child(text(move || format!("Log: {}", changes.get().join(" "))))
+}
+
+#[test]
+fn digit_ime_composition_commits_once_and_blur_resets_composing() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<TimeFieldWithOtherInput>())
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let input_values = Arc::new(Mutex::new(Vec::<(NodeId, String)>::new()));
+    let values = input_values.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::InputValue { id, text, .. } = item {
+                values.lock().unwrap().push((*id, text.clone()));
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("text:09").unwrap();
+    app.press("text:09").unwrap();
+    let field_id = app.screen().id("label:Start time").unwrap();
+
+    // Composing digits "12" holds during preedit and commits once on Enter.
+    app.compose("label:Start time", "12").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.screen().shows("09"));
+    assert_eq!(log(&app), "");
+
+    app.press_key("enter").unwrap();
+    app.wait_for("text:12").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.screen().shows("30"));
+    assert_eq!(log(&app), "01:30:00 12:30:00");
+    assert_eq!(
+        app.screen().input_field_text("label:Start time").unwrap(),
+        Some("12:30")
+    );
+
+    // Blurring mid-composition without a trailing CompositionChange(false)
+    // resets composing and restores the hidden field value so drifted preedit
+    // does not linger and subsequent typing "34" updates the minute segment.
+    input_values.lock().unwrap().clear();
+    send_composition(&app, field_id, true, "nihao");
+    send_change_text(&app, field_id, "12:30nihao", 2);
+    send_selection(&app, field_id, 5, 10);
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(input_values_for(&input_values, field_id).is_empty());
+
+    app.type_text("id:other", "").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(input_values_for(&input_values, field_id), ["12:30"]);
+    assert_eq!(
+        app.screen().input_field_text("label:Start time").unwrap(),
+        Some("12:30")
+    );
+
+    app.type_text("label:Start time", "34").unwrap();
+    app.wait_for("text:34").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.screen().shows("12"));
+    assert_eq!(log(&app), "01:30:00 12:30:00 12:03:00 12:34:00");
+    assert_eq!(
+        app.screen().input_field_text("label:Start time").unwrap(),
+        Some("12:34")
+    );
+}
+
+#[component]
+fn DialogOverTimeField() -> impl IntoElement {
+    let open = signal(false);
+    let changes = signal(Vec::<String>::new());
+    on_key_with(
+        "f5",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| open.update(|o| *o = !*o),
+    );
+    view()
+        .child(
+            time_field()
+                .accessibility_label("Start time")
+                .precision(TimePrecision::Second)
+                .default_value(at(9, 30).unwrap())
+                .segment_class("focus:opacity-50")
+                .on_change(move |t: &TimeOfDay| {
+                    changes.update(|l| l.push(t.0.format("%H:%M:%S").to_string()));
+                })
+                .w(px(200.0))
+                .h(px(30.0)),
+        )
+        .child(when(open, move || {
+            dialog()
+                .label("Covering")
+                .close_on_escape(true)
+                .on_cancel(move || open.set(false))
+                .child(view().child(text("Covering dialog")))
+        }))
+        .child(text(move || format!("Log: {}", changes.get().join(" "))))
+}
+
+#[test]
+fn modal_dialog_over_focused_time_field_blocks_focus_keys() {
+    for os in [Os::Ios, Os::MacOs] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<DialogOverTimeField>())
+        };
+        config.environment.os = os;
+        let mut app = Headless::start(config).expect("the engine starts");
+        let latest_keymap = Arc::new(Mutex::new(None::<Arc<Keymap>>));
+        let keymap_sink = latest_keymap.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::Keymap(keymap) = item {
+                    *keymap_sink.lock().unwrap() = Some(keymap.clone());
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("text:30").unwrap();
+
+        // Select the middle segment (Minute) so all six focus keys
+        // (up, down, left, right, tab, shift+tab) are bound at once.
+        app.press("text:30").unwrap();
+        app.idle(Duration::from_millis(50)).unwrap();
+
+        let keymap = latest_keymap
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("focused TimeField mounts its keymap");
+        for (key, shift) in [
+            (Key::Up, false),
+            (Key::Down, false),
+            (Key::Left, false),
+            (Key::Right, false),
+            (Key::Tab, false),
+            (Key::Tab, true),
+        ] {
+            let binding = keymap
+                .bindings()
+                .iter()
+                .find(|b| b.keystroke.key == key && b.keystroke.modifiers.shift == shift)
+                .unwrap_or_else(|| {
+                    panic!("missing binding for ({key:?}, shift={shift}) on {os:?}")
+                });
+            assert!(
+                binding.for_focus,
+                "binding ({key:?}, shift={shift}) must set for_focus on {os:?}"
+            );
+            if os == Os::MacOs {
+                assert!(
+                    binding.window.is_some(),
+                    "desktop focus key ({key:?}, shift={shift}) must scope to its window"
+                );
+            }
+        }
+
+        // Open a modal Dialog over the focused TimeField: none of the six
+        // keys may step or move segments while covered.
+        app.press_key("f5").unwrap();
+        app.wait_for("text:Covering dialog").unwrap();
+        for key in ["up", "down", "left", "right", "tab", "shift+tab"] {
+            app.press_key(key).unwrap();
+        }
+        app.idle(Duration::from_millis(50)).unwrap();
+        assert!(app.screen().shows("09"));
+        assert!(app.screen().shows("30"));
+        assert!(app.screen().shows("00"));
+        assert_eq!(log(&app), "");
+
+        // Close the modal Dialog: stepping resumes on the unchanged Minute segment.
+        app.press_key("f5").unwrap();
+        app.wait_until("covering dialog closed", Duration::from_secs(5), |s| {
+            !s.shows("Covering dialog")
+        })
+        .unwrap();
+        app.press_key("up").unwrap();
+        app.wait_for("text:31").unwrap();
+        assert_eq!(log(&app), "09:31:00");
+    }
 }

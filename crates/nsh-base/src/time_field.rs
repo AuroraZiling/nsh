@@ -621,6 +621,11 @@ pub(crate) fn field(
     // While the user's typed text waits for its `correction`: the field's
     // text is the correction's to set.
     let typing = stored(false);
+    // While an input method is composing, preedit text and selection changes
+    // belong to the marked range and wait until the composition ends.
+    let composing = stored(false);
+    let pending_text = stored(None::<String>);
+    let compose_base = stored(None::<String>);
     let echoes = stored(Vec::<String>::new());
     // The time the app last set or was told: a half-typed time out of range
     // is reported as the time it will be held to, which may be it already.
@@ -655,6 +660,42 @@ pub(crate) fn field(
         });
     };
 
+    let abort_composition = move || {
+        if !composing.replace(false) {
+            return;
+        }
+        compose_base.replace(None);
+        let drifted = pending_text.replace(None);
+        let now = untracked(shown);
+        if let Some(drifted) = drifted
+            && drifted != now
+        {
+            if let Some(task) = correction.replace(None) {
+                task.cancel();
+            }
+            typing.replace(false);
+            if text_now.get_untracked() != now {
+                text_now.set(now);
+            } else {
+                text_now.set(drifted);
+                let task = owner.run(|| {
+                    spawn(async move {
+                        if !composing.get() {
+                            text_now.set(untracked(shown));
+                        }
+                    })
+                });
+                correction.replace(Some(task));
+            }
+        } else if text_now.get_untracked() != now {
+            if let Some(task) = correction.replace(None) {
+                task.cancel();
+            }
+            typing.replace(false);
+            text_now.set(now);
+        }
+    };
+
     effect(move || {
         let (precision, cycle) = (config.precision.get(), config.hour_cycle.get());
         untracked(|| editor.update(|e| e.set_format(precision, cycle)));
@@ -676,11 +717,12 @@ pub(crate) fn field(
     });
     // The field's text follows the time shown (but for a typed text: one
     // batch per event runs this after `typed`, and taking the text back
-    // here would keep the binding from sending the typed text first).
+    // here would keep the binding from sending the typed text first; nor
+    // while an input method is composing).
     effect(move || {
         let now = shown();
         untracked(|| {
-            if !typing.get() && text_now.get() != now {
+            if !typing.get() && !composing.get() && text_now.get() != now {
                 text_now.set(now);
             }
         });
@@ -704,6 +746,7 @@ pub(crate) fn field(
     effect(move || {
         if config.disabled.get() {
             untracked(|| {
+                abort_composition();
                 if editor.with(|e| e.pending_digit.is_some()) {
                     editor.update(|e| e.pending_digit = None);
                 }
@@ -758,9 +801,13 @@ pub(crate) fn field(
     };
 
     // What the user typed into the native field goes to the segment.
-    let typed = {
+    let typed: Rc<dyn Fn(&str)> = {
         let edit = edit.clone();
-        move |text: &str| {
+        Rc::new(move |text: &str| {
+            if composing.get() {
+                pending_text.replace(Some(text.to_owned()));
+                return;
+            }
             if let Some(task) = correction.replace(None) {
                 task.cancel();
             }
@@ -808,6 +855,9 @@ pub(crate) fn field(
             text_now.set(text.to_owned());
             let task = spawn(async move {
                 typing.replace(false);
+                if composing.get() {
+                    return;
+                }
                 let now = untracked(shown);
                 text_now.set(now.clone());
                 if !config.disabled.get_untracked() {
@@ -815,7 +865,7 @@ pub(crate) fn field(
                 }
             });
             correction.replace(Some(task));
-        }
+        })
     };
 
     // The keys while the field has the focus: bound again only when the
@@ -889,6 +939,8 @@ pub(crate) fn field(
     // Leaving the field holds a half-typed time to the bounds, and drops
     // what the app refused.
     let commit = edit.clone();
+    let on_change_typed = typed.clone();
+    let on_compose_typed = typed;
     let native = input()
         .element_ref(&field_ref)
         .absolute()
@@ -909,9 +961,50 @@ pub(crate) fn field(
         .optional_label(config.accessibility_label)
         .accessibility_described_by_target(config.accessibility_described_by)
         .value(move || text_now.get())
-        .on_change(move |text: &str| typed(text))
-        .on_selection_change(move |selection: &Selection| {
+        .on_change(move |text: &str| on_change_typed(text))
+        .on_composition_change(move |c: &nsh_core::element::Composition| {
             if config.disabled.get_untracked() {
+                abort_composition();
+                return;
+            }
+            if c.composing {
+                if let Some(task) = correction.replace(None) {
+                    task.cancel();
+                }
+                typing.replace(false);
+                if !composing.replace(true) {
+                    compose_base.replace(Some(text_now.get_untracked()));
+                    pending_text.replace(None);
+                }
+                return;
+            }
+            let was_composing = composing.replace(false);
+            let pending = pending_text.replace(None);
+            let base = compose_base.replace(None);
+            if let Some(text) = pending {
+                let now = untracked(shown);
+                if base.as_deref() == Some(text.as_str()) && text == now {
+                    if text_now.get_untracked() != now {
+                        text_now.set(now.clone());
+                    }
+                    if !config.disabled.get_untracked() {
+                        field_ref.set_selection(utf16_len(&now), utf16_len(&now));
+                    }
+                } else {
+                    on_compose_typed(&text);
+                }
+            } else if was_composing {
+                let now = untracked(shown);
+                if text_now.get_untracked() != now {
+                    text_now.set(now.clone());
+                }
+                if !config.disabled.get_untracked() {
+                    field_ref.set_selection(utf16_len(&now), utf16_len(&now));
+                }
+            }
+        })
+        .on_selection_change(move |selection: &Selection| {
+            if config.disabled.get_untracked() || composing.get() {
                 return;
             }
             // The caret stays at the end: nothing is edited in the middle. A
@@ -932,6 +1025,7 @@ pub(crate) fn field(
             focused.set(true);
         })
         .on_blur(move || {
+            abort_composition();
             let was_focused = focused.get_untracked();
             focused.set(false);
             if !was_focused || config.disabled.get_untracked() {
@@ -975,12 +1069,13 @@ pub(crate) fn field(
     vec![native, segments]
 }
 
-/// Binds `key` while the current owner lives, firing on any focus.
+/// Binds `key` while the current owner lives, for the focused field.
 fn bind_key(key: &str, repeat: bool, f: impl Fn() + 'static) {
     on_key_with(
         key,
         KeyOptions {
             when: When::Always,
+            for_focus: true,
             repeat,
             ..Default::default()
         },
