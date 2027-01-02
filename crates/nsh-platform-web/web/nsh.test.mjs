@@ -9,8 +9,8 @@ import { createContext, runInContext } from "node:vm";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, CLASSES, webBridge } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, CLASSES, webBridge };`)}`
+const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, parsePaintGradients, paintBackgroundGradients, canvasBlendOperation, CLASSES, webBridge } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, parsePaintGradients, paintBackgroundGradients, canvasBlendOperation, CLASSES, webBridge };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -8215,6 +8215,470 @@ test("paintTree bounds filter scratch clears and copies to the painted region an
     }
   } finally {
     [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("parsePaintGradients parses linear, radial, conic, repeating, and multi-layer CSS gradients", () => {
+  assert.equal(parsePaintGradients(""), null);
+  assert.equal(parsePaintGradients(null), null);
+  assert.equal(parsePaintGradients("none"), null);
+  assert.equal(parsePaintGradients('url("https://example.test/a.png")'), null);
+
+  // Linear: default direction, angle units, side/corner directions, double-position & px stops.
+  const linDefault = parsePaintGradients("linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))");
+  assert.equal(linDefault.length, 1);
+  assert.equal(linDefault[0].kind, "linear");
+  assert.equal(linDefault[0].repeating, false);
+  assert.equal(linDefault[0].angle, Math.PI);
+  assert.equal(linDefault[0].corner, null);
+  assert.deepEqual(linDefault[0].stops, [
+    { color: "rgb(255, 0, 0)", pos: null },
+    { color: "rgb(0, 0, 255)", pos: null },
+  ]);
+
+  const linCorner = parsePaintGradients("repeating-linear-gradient(to right bottom, rgba(255, 0, 0, 0.5) 0px 10px, #00f 20px)");
+  assert.equal(linCorner.length, 1);
+  assert.equal(linCorner[0].repeating, true);
+  assert.deepEqual(linCorner[0].corner, [true, true]);
+  assert.deepEqual(linCorner[0].stops, [
+    { color: "rgba(255, 0, 0, 0.5)", pos: { share: 0, length: 0 } },
+    { color: "rgba(255, 0, 0, 0.5)", pos: { share: 0, length: 10 } },
+    { color: "#00f", pos: { share: 0, length: 20 } },
+  ]);
+
+  const linTurn = parsePaintGradients("linear-gradient(0.25turn, red 10%, blue calc(100% - 10px))");
+  assert.ok(Math.abs(linTurn[0].angle - Math.PI / 2) < 1e-6);
+  assert.deepEqual(linTurn[0].stops[1].pos, { share: 1, length: -10 });
+
+  // Radial: normalized defaults, keywords, explicit radii, position.
+  const radDefault = parsePaintGradients("radial-gradient(rgb(255, 0, 0), rgb(0, 0, 255))");
+  assert.equal(radDefault[0].kind, "radial");
+  assert.equal(radDefault[0].circle, false);
+  assert.equal(radDefault[0].size, "farthest-corner");
+  assert.deepEqual(radDefault[0].pos, [{ share: 0.5, length: 0 }, { share: 0.5, length: 0 }]);
+
+  const radCircle = parsePaintGradients("repeating-radial-gradient(closest-side circle at 25% 75%, red 0px, blue 15px)");
+  assert.equal(radCircle[0].repeating, true);
+  assert.equal(radCircle[0].circle, true);
+  assert.equal(radCircle[0].size, "closest-side");
+  assert.deepEqual(radCircle[0].pos, [{ share: 0.25, length: 0 }, { share: 0.75, length: 0 }]);
+
+  const radSingleRadius = parsePaintGradients("radial-gradient(40px at 10px 20px, red, blue)");
+  assert.equal(radSingleRadius[0].circle, true);
+  assert.deepEqual(radSingleRadius[0].radii, [{ share: 0, length: 40 }]);
+  assert.deepEqual(radSingleRadius[0].pos, [{ share: 0, length: 10 }, { share: 0, length: 20 }]);
+
+  const radEllipse = parsePaintGradients("radial-gradient(ellipse 60% 30px at right 10px bottom 5px, red, blue)");
+  assert.equal(radEllipse[0].circle, false);
+  assert.deepEqual(radEllipse[0].radii, [{ share: 0.6, length: 0 }, { share: 0, length: 30 }]);
+  assert.deepEqual(radEllipse[0].pos, [{ share: 1, length: -10 }, { share: 1, length: -5 }]);
+
+  // Conic: from angle, position, degree/turn/rad stops.
+  const conic = parsePaintGradients("repeating-conic-gradient(from 90deg at 20% 80%, red 0deg 45deg, blue 0.25turn)");
+  assert.equal(conic[0].kind, "conic");
+  assert.equal(conic[0].repeating, true);
+  assert.ok(Math.abs(conic[0].from - Math.PI / 2) < 1e-6);
+  assert.deepEqual(conic[0].pos, [{ share: 0.2, length: 0 }, { share: 0.8, length: 0 }]);
+  assert.deepEqual(conic[0].stops, [
+    { color: "red", pos: { share: 0, length: 0 } },
+    { color: "red", pos: { share: 0.125, length: 0 } },
+    { color: "blue", pos: { share: 0.25, length: 0 } },
+  ]);
+
+  // Multi-layer list preserves CSS order and ignores non-gradient layers.
+  const multi = parsePaintGradients(
+    'linear-gradient(to right, rgba(255, 0, 0, 0.5), rgba(0, 0, 255, 0.5)), url("skip.png"), conic-gradient(red, yellow)',
+  );
+  assert.equal(multi.length, 2);
+  assert.equal(multi[0].kind, "linear");
+  assert.equal(multi[1].kind, "conic");
+});
+
+test("paintBackgroundGradients paints layers bottom-to-top with linear, elliptical radial, conic, and repeating geometry", () => {
+  const makeRecorder = (withConic = true) => {
+    const ops = [];
+    const makeGrad = (type, args) => {
+      const stops = [];
+      const g = { type, args, stops, addColorStop(t, color) { stops.push([Math.round(t * 1e4) / 1e4, color]); } };
+      return g;
+    };
+    const dst = {
+      fillStyle: null,
+      save() { ops.push(["save"]); },
+      restore() { ops.push(["restore"]); },
+      translate(x, y) { ops.push(["translate", x, y]); },
+      scale(sx, sy) { ops.push(["scale", sx, sy]); },
+      createLinearGradient(...args) { return makeGrad("linear", args); },
+      createRadialGradient(...args) { return makeGrad("radial", args); },
+      fillRect(x, y, w, h) { ops.push(["fillRect", this.fillStyle, x, y, w, h]); },
+    };
+    if (withConic) dst.createConicGradient = (...args) => makeGrad("conic", args);
+    return { dst, ops };
+  };
+
+  // Multi-layer bottom-to-top order: radial bottom, linear top.
+  {
+    const { dst, ops } = makeRecorder(true);
+    const layers = parsePaintGradients(
+      "linear-gradient(to right, #f00 0%, #00f 100%), radial-gradient(circle closest-side at 50% 50%, #0f0 0%, #000 100%)",
+    );
+    paintBackgroundGradients(dst, layers, 10, 20, 200, 100);
+    const fills = ops.filter(([k]) => k === "fillRect");
+    assert.equal(fills.length, 2);
+    assert.equal(fills[0][1].type, "radial", "bottom layer paints first");
+    assert.deepEqual(fills[0][1].args, [110, 70, 0, 110, 70, 50]);
+    assert.equal(fills[1][1].type, "linear", "top layer paints last");
+    assert.deepEqual(fills[1][1].args.map((v) => Math.round(v * 1e6) / 1e6), [10, 70, 210, 70]);
+    assert.deepEqual(fills[1][1].stops, [[0, "#f00"], [1, "#00f"]]);
+  }
+
+  // Shifted repeating linear extends endpoints so all Canvas stops stay in [0, 1] without throwing.
+  {
+    const { dst, ops } = makeRecorder(true);
+    const layers = parsePaintGradients("repeating-linear-gradient(to right, #f00 10px, #00f 30px)");
+    paintBackgroundGradients(dst, layers, 0, 0, 100, 40);
+    assert.equal(ops.length, 1);
+    const grad = ops[0][1];
+    assert.equal(grad.type, "linear");
+    assert.deepEqual(grad.args.map((v) => Math.round(v * 1e6) / 1e6), [-10, 20, 110, 20]);
+    assert.equal(grad.stops[0][0], 0);
+    assert.equal(grad.stops[grad.stops.length - 1][0], 1);
+    assert.equal(grad.stops.length, 12);
+  }
+
+  // Elliptical repeating radial applies scale(1, ry/rx) and unrolls rings out to farthest corner.
+  {
+    const { dst, ops } = makeRecorder(true);
+    const layers = parsePaintGradients("repeating-radial-gradient(ellipse 40px 20px at 50% 50%, #f00 0px, #00f 20px)");
+    paintBackgroundGradients(dst, layers, 0, 0, 160, 80);
+    assert.deepEqual(ops[0], ["save"]);
+    assert.deepEqual(ops[1], ["translate", 80, 40]);
+    assert.deepEqual(ops[2], ["scale", 1, 0.5]);
+    const fill = ops[3];
+    assert.equal(fill[0], "fillRect");
+    assert.equal(fill[1].type, "radial");
+    assert.deepEqual(fill[1].args.slice(0, 5), [0, 0, 0, 0, 0]);
+    // Farthest corner is at normalized distance hypot(80/40, 40/20) = hypot(2, 2) ~= 2.828 -> 6 periods (0..3).
+    assert.equal(fill[1].args[5], 120);
+    assert.equal(fill[1].stops.length, 12);
+    assert.deepEqual(fill.slice(2), [-80, -80, 160, 160]);
+    assert.deepEqual(ops[4], ["restore"]);
+  }
+
+  // Degenerate zero-radius radial falls back to solid fill with the last stop color.
+  {
+    const { dst, ops } = makeRecorder(true);
+    const layers = parsePaintGradients("radial-gradient(circle closest-side at 0% 50%, #f00, #00f)");
+    paintBackgroundGradients(dst, layers, 0, 0, 100, 100);
+    assert.deepEqual(ops, [["fillRect", "#00f", 0, 0, 100, 100]]);
+  }
+
+  // Conic shifts CSS 0deg to Canvas -PI/2, unrolls repeating sectors, and skips cleanly if createConicGradient is missing.
+  {
+    const layers = parsePaintGradients("repeating-conic-gradient(from 90deg at 50% 50%, #f00 0deg, #00f 90deg)");
+    const { dst, ops } = makeRecorder(true);
+    paintBackgroundGradients(dst, layers, 10, 20, 100, 100);
+    assert.equal(ops.length, 1);
+    const grad = ops[0][1];
+    assert.equal(grad.type, "conic");
+    assert.ok(Math.abs(grad.args[0] - 0) < 1e-6, "from 90deg maps to 0 rad in Canvas 2D");
+    assert.deepEqual(grad.args.slice(1), [60, 70]);
+    assert.equal(grad.stops.length, 8);
+    assert.deepEqual(grad.stops[0], [0, "#f00"]);
+    assert.deepEqual(grad.stops[grad.stops.length - 1], [1, "#00f"]);
+
+    const noConic = makeRecorder(false);
+    paintBackgroundGradients(noConic.dst, layers, 10, 20, 100, 100);
+    assert.equal(noConic.ops.length, 0);
+  }
+});
+
+test("canvasBlendOperation maps CSS mix-blend-mode values to Canvas 2D composite operations", () => {
+  assert.equal(canvasBlendOperation(null), null);
+  assert.equal(canvasBlendOperation(""), null);
+  assert.equal(canvasBlendOperation("normal"), null);
+  assert.equal(canvasBlendOperation("unknown-mode"), null);
+  assert.equal(canvasBlendOperation("plus-darker"), null);
+  assert.equal(canvasBlendOperation("plus-lighter"), "lighter");
+  for (const mode of [
+    "multiply", "screen", "overlay", "darken", "lighten",
+    "color-dodge", "color-burn", "hard-light", "soft-light",
+    "difference", "exclusion", "hue", "saturation", "color", "luminosity",
+  ]) {
+    assert.equal(canvasBlendOperation(mode), mode);
+  }
+});
+
+test("paintStyle caches gradients, backgroundClipText, and blendMode and invalidates on mutation", () => {
+  const { player } = fakePlayer();
+  const el = { classList: { contains: () => false } };
+  let backgroundImage = "none";
+  let backgroundClip = "border-box";
+  let webkitBackgroundClip = "";
+  let mixBlendMode = "normal";
+  let reads = 0;
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => {
+    reads += 1;
+    return {
+      display: "block",
+      opacity: "1",
+      visibility: "visible",
+      backgroundColor: "transparent",
+      backgroundImage,
+      backgroundClip,
+      webkitBackgroundClip,
+      mixBlendMode,
+      borderTopWidth: "0px",
+      filter: "none",
+    };
+  };
+  player.paintGen = player.paintReset = 0;
+  try {
+    const plain = player.paintStyle(el, 0);
+    assert.equal(plain.gradients, null);
+    assert.equal(plain.backgroundClipText, false);
+    assert.equal(plain.blendMode, null);
+    assert.equal(reads, 1);
+
+    backgroundImage = "linear-gradient(to right, rgb(255, 0, 0), rgb(0, 0, 255))";
+    webkitBackgroundClip = "text";
+    mixBlendMode = "multiply";
+    assert.equal(player.paintStyle(el, 0).gradients, null, "cached until touched");
+    assert.equal(reads, 1);
+
+    player.touchAll([{ type: "attributes", target: el }]);
+    const updated = player.paintStyle(el, player.stampOf(el, 0));
+    assert.equal(updated.gradients.length, 1);
+    assert.equal(updated.backgroundClipText, true);
+    assert.equal(updated.blendMode, "multiply");
+    assert.equal(reads, 2);
+
+    const cached = player.paintStyle(el, player.stampOf(el, 0));
+    assert.equal(cached.gradients, updated.gradients, "reuses parsed gradients across cached reads");
+    assert.equal(reads, 2);
+  } finally {
+    globalThis.getComputedStyle = saved;
+  }
+});
+
+test("paintTree isolates mixBlendMode groups, combines filter and blend mode, and skips text-clipped or tinted gradients", () => {
+  const { player } = fakePlayer();
+  const created = [];
+  const makeMockCanvas = (label, withFilter = true, initialTransform = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }) => {
+    const draws = [];
+    const fills = [];
+    const stack = [];
+    let transform = { ...initialTransform };
+    const canvas = {
+      name: label,
+      width: 0,
+      height: 0,
+      draws,
+      fills,
+      getContext(kind, options) {
+        if (kind === "2d" && options) this.options = options;
+        return kind === "2d" ? cx : null;
+      },
+    };
+    const cxProto = {
+      save() {
+        stack.push({
+          transform: { ...transform },
+          globalAlpha: this.globalAlpha,
+          globalCompositeOperation: this.globalCompositeOperation,
+          ...(withFilter ? { filter: this.filter } : {}),
+        });
+      },
+      restore() {
+        const s = stack.pop();
+        if (!s) return;
+        transform = s.transform;
+        this.globalAlpha = s.globalAlpha;
+        this.globalCompositeOperation = s.globalCompositeOperation;
+        if (withFilter) this.filter = s.filter;
+      },
+    };
+    const cx = Object.assign(Object.create(cxProto), {
+      canvas,
+      globalAlpha: 1,
+      globalCompositeOperation: "source-over",
+      ...(withFilter ? { filter: "none" } : {}),
+      fillStyle: "",
+      getTransform() { return { ...transform }; },
+      setTransform(a, b, c, d, e, f) { transform = { a, b, c, d, e, f }; },
+      clearRect() {},
+      beginPath() {},
+      rect() {},
+      roundRect() {},
+      clip() {},
+      createLinearGradient(...args) {
+        const stops = [];
+        return { type: "linear", args, stops, addColorStop(t, c) { stops.push([t, c]); } };
+      },
+      fill() { fills.push({ kind: "fill", style: this.fillStyle }); },
+      fillRect(x, y, w, h) { fills.push({ kind: "fillRect", style: this.fillStyle, rect: [x, y, w, h] }); },
+      drawImage(target, ...args) {
+        draws.push({
+          target,
+          globalCompositeOperation: this.globalCompositeOperation,
+          filter: withFilter ? this.filter : undefined,
+          globalAlpha: this.globalAlpha,
+          args,
+        });
+      },
+    });
+    return { canvas, cx };
+  };
+
+  const blendedGrad = {
+    name: "blendedGrad",
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 60, height: 40 }),
+  };
+  const combined = {
+    name: "combined",
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 80, top: 10, width: 40, height: 40 }),
+  };
+  const clipText = {
+    name: "clipText",
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 130, top: 10, width: 40, height: 40 }),
+  };
+  const tintedImg = {
+    name: "tintedImg",
+    _kind: "image",
+    _tint: "#3355ff",
+    _src: "data:image/svg+xml,<svg/>",
+    _loaded: false,
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 180, top: 10, width: 20, height: 20 }),
+  };
+  const host = { children: [blendedGrad, combined, clipText, tintedImg] };
+
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement: () => {
+      const mock = makeMockCanvas(`scratch${created.length}`, true);
+      created.push(mock.canvas);
+      return mock.canvas;
+    },
+  };
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: el === blendedGrad ? "0.75" : "1",
+    visibility: "visible",
+    backgroundColor: el === combined ? "rgb(255, 0, 0)" : "transparent",
+    backgroundImage: el === blendedGrad || el === clipText || el === tintedImg
+      ? "linear-gradient(to right, rgb(255, 0, 0), rgb(0, 0, 255))"
+      : "none",
+    backgroundClip: el === clipText ? "text" : "border-box",
+    mixBlendMode: el === blendedGrad ? "multiply" : el === combined ? "plus-lighter" : "normal",
+    borderTopWidth: "0px",
+    filter: el === combined ? "brightness(0.5)" : "none",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const dest = makeMockCanvas("dest", true);
+    dest.canvas.width = 220;
+    dest.canvas.height = 100;
+    dest.canvas._steady = false;
+    dest.canvas._letters = false;
+
+    player.paintTree(dest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created.length, 1, "reuses one depth-0 scratch canvas across blended siblings");
+    assert.equal(dest.canvas.draws.length, 2, "composites blendedGrad and combined, skips clipText and tintedImg");
+    assert.equal(dest.canvas.draws[0].globalCompositeOperation, "multiply");
+    assert.equal(dest.canvas.draws[0].filter, "none");
+    assert.equal(dest.canvas.draws[0].globalAlpha, 0.75);
+    assert.equal(dest.canvas.draws[1].globalCompositeOperation, "lighter");
+    assert.equal(dest.canvas.draws[1].filter, "brightness(0.5)");
+    assert.equal(dest.cx.globalCompositeOperation, "source-over", "restores source-over after compositing");
+    assert.equal(dest.canvas.fills.length, 0, "text-clipped and tinted-image gradients are not painted as filled boxes");
+    assert.equal(created[0].fills[0].style.type, "linear", "gradient-only blended view computes non-empty bounds and paints");
+
+    // Without cx.filter (Safari), mixBlendMode still isolates and composites without setting filter.
+    const noFilterDest = makeMockCanvas("safari", false);
+    noFilterDest.canvas.width = 220;
+    noFilterDest.canvas.height = 100;
+    noFilterDest.canvas._steady = false;
+    noFilterDest.canvas._letters = false;
+    player.paintTree(noFilterDest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(noFilterDest.canvas.draws.length, 2);
+    assert.equal(noFilterDest.canvas.draws[0].globalCompositeOperation, "multiply");
+    assert.equal(noFilterDest.canvas.draws[1].globalCompositeOperation, "lighter");
+    assert.equal("filter" in noFilterDest.cx, false);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("shareBackdrops excludes backdrop readers inside an active mix-blend-mode ancestor", () => {
+  const { player } = fakePlayer();
+  player.root = { parentElement: null, classList: { contains: () => false } };
+  const plainParent = { parentElement: player.root, classList: { contains: () => false } };
+  const blendedParent = { parentElement: player.root, classList: { contains: () => false } };
+  const reader = (parentElement, left, top) => ({
+    parentElement,
+    isConnected: true,
+    _shaderVisible: true,
+    _frame: [left, top, 40, 40],
+    _shader: { layer: { role: 0, overflow: 0 }, stale: 2, dirty: false, pictures: [] },
+    classList: { contains: () => false },
+    getBoundingClientRect: () => ({ left, top, width: 40, height: 40, right: left + 40, bottom: top + 40 }),
+  });
+  const plain1 = reader(plainParent, 0, 0);
+  const plain2 = reader(plainParent, 50, 0);
+  const inBlend1 = reader(blendedParent, 0, 100);
+  const inBlend2 = reader(blendedParent, 50, 100);
+  player.shaderViews = new Set([plain1, plain2, inBlend1, inBlend2]);
+  player.shaderDraws = () => true;
+  player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
+  const sharedCx = { filter: "none", setTransform() {}, clearRect() {} };
+  player._sharedBackdrop = { width: 0, height: 0, getContext: () => sharedCx };
+  let paints = 0;
+  player.paintHost = () => { paints += 1; };
+  player.watchPaint = () => {};
+  player.turned = () => false;
+  player.paintGen = player.paintReset = 0;
+  let plainBlend = "normal";
+  const saved = [globalThis.getComputedStyle, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: "visible",
+    backgroundColor: "transparent",
+    borderTopWidth: "0px",
+    filter: "none",
+    mixBlendMode: el === blendedParent ? "multiply" : el === plainParent ? plainBlend : "normal",
+  });
+  try {
+    assert.equal(player.blendedAbove(plain1, sharedCx), false);
+    assert.equal(player.blendedAbove(inBlend1, sharedCx), true);
+    player.shareBackdrops();
+    assert.deepEqual(
+      [plain1, plain2, inBlend1, inBlend2].map((el) => Boolean(el._shader.stale & 2)),
+      [false, false, true, true],
+    );
+    assert.equal(paints, 1);
+
+    // Invalidates cached ancestor styles when mutated.
+    plainBlend = "screen";
+    player.touchAll([{ type: "attributes", target: plainParent }]);
+    assert.equal(player.blendedAbove(plain1, sharedCx), true);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.devicePixelRatio] = saved;
   }
 });
 

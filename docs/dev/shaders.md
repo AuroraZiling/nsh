@@ -354,9 +354,9 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   - Web (`shareBackdrops`, before the first view of `shaderFrame` paints): readers grouped the same way
     (`backdropSets`) are painted by one `paintTree` over their union with a map of stops: where painting would stop
     at a reader, its picture is copied out of the union, and painting stops once the set is empty. Readers in one set
-    are in the same effects. A reader under a transform, or under a CSS `filter` where the 2D canvas context has
-    `filter`, paints its own, and so does one whose box meets another shader's that draws this frame, such as one
-    inside it, in its turn, so it has what that one drew.
+    are in the same effects. A reader under a transform, under a CSS `filter` where the 2D canvas context has
+    `filter`, or under an active CSS `mix-blend-mode` paints its own, and so does one whose box meets another
+    shader's that draws this frame, such as one inside it, in its turn, so it has what that one drew.
   - Windows reads backdrops back from the window's own target and Linux and Android picture them as their views draw:
     they share no picture.
 - **Built-ins.** `struct Nsh` is 32 bytes: `size`, `time`, `scale`, `progress`, `overflow`, which `@size(12)` pads
@@ -500,9 +500,11 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
 `[sampler uniform name, input]` pairs (0 content, 1 backdrop, 2 from, 3 to); `MountItem::ShaderTransition`,
 `ShaderInput` and `NavShader` are `["sht", id, ms]`, `["shi", id]` and `["shn", id, layer, ms]`.
 
-- **Pictures.** `paintTree` paints a view's children into a 2D canvas in points (backgrounds, rounded corners,
-  uniform borders, images fitted by `object-fit`, canvases, other shaders' pictures among them, text runs, clipping,
-  opacity, filters where the 2D context has `filter` (left out elsewhere, as in Safari), and the views' own transforms, perspective approximated; no gradients or shadows; cross-origin images
+- **Pictures.** `paintTree` paints a view's children into a 2D canvas in points (backgrounds, CSS background gradients,
+  rounded corners, uniform borders, images fitted by `object-fit`, canvases, other shaders' pictures among them, text
+  runs, clipping, opacity, filters where the 2D context has `filter` (left out elsewhere, as in Safari),
+  `mix-blend-mode` where the 2D context supports the blend operation, and the views' own transforms, perspective
+  approximated; no box shadows or clip paths; cross-origin images
   without CORS are left out so the canvas stays readable, and so are the app's canvases that drew one, which `draw`
   marks `_tainted` for good, as the browser never clears its own flag). Pictures cover the box plus `overflow` on
   each side and are uploaded premultiplied (`UNPACK_PREMULTIPLY_ALPHA_WEBGL`), linear and clamped, to the program's

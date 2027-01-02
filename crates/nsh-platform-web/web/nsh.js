@@ -1588,6 +1588,588 @@ function filterOutset(filter) {
   return [left, top, right, bottom];
 }
 
+/** CSS `mix-blend-mode` names mapped to Canvas 2D `globalCompositeOperation`. */
+const CANVAS_BLEND_OPS = {
+  multiply: "multiply",
+  screen: "screen",
+  overlay: "overlay",
+  darken: "darken",
+  lighten: "lighten",
+  "color-dodge": "color-dodge",
+  "color-burn": "color-burn",
+  "hard-light": "hard-light",
+  "soft-light": "soft-light",
+  difference: "difference",
+  exclusion: "exclusion",
+  hue: "hue",
+  saturation: "saturation",
+  color: "color",
+  luminosity: "luminosity",
+  "plus-lighter": "lighter",
+};
+
+/**
+ * Maps CSS `mix-blend-mode` to a Canvas 2D `globalCompositeOperation`, or
+ * `null` for `"normal"` and modes the 2D context does not support.
+ */
+function canvasBlendOperation(mode, cx) {
+  if (!mode || mode === "normal") return null;
+  const op = CANVAS_BLEND_OPS[mode];
+  if (op) return op;
+  if (
+    mode === "plus-darker" &&
+    cx &&
+    typeof CanvasRenderingContext2D === "function" &&
+    (cx instanceof CanvasRenderingContext2D ||
+      (typeof OffscreenCanvasRenderingContext2D === "function" && cx instanceof OffscreenCanvasRenderingContext2D))
+  ) {
+    const prev = cx.globalCompositeOperation;
+    for (const candidate of ["plus-darker", "darker"]) {
+      cx.globalCompositeOperation = candidate;
+      if (cx.globalCompositeOperation === candidate) {
+        cx.globalCompositeOperation = prev;
+        return candidate;
+      }
+    }
+    cx.globalCompositeOperation = prev;
+  }
+  return null;
+}
+
+/** Splits `text` on top-level `delim` characters (outside parentheses and quotes). */
+function splitTopLevel(text, delim = ",") {
+  const out = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < text.length) i += 1;
+      else if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      if (depth > 0) depth -= 1;
+    } else if (depth === 0 && ch === delim) {
+      out.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail || out.length) out.push(tail);
+  return out;
+}
+
+/** Splits `text` into top-level whitespace-separated tokens (keeping `(...)` intact). */
+function tokenizeTopLevel(text) {
+  const tokens = [];
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(") {
+      if (start < 0) start = i;
+      depth += 1;
+    } else if (ch === ")") {
+      if (depth > 0) depth -= 1;
+    } else if (depth === 0 && /\s/.test(ch)) {
+      if (start >= 0) {
+        tokens.push(text.slice(start, i));
+        start = -1;
+      }
+    } else if (start < 0) {
+      start = i;
+    }
+  }
+  if (start >= 0) tokens.push(text.slice(start));
+  return tokens;
+}
+
+/** Parses a CSS angle token (`deg`, `rad`, `grad`, `turn`, or `0`) into radians, or `null`. */
+function parseCssAngle(token) {
+  if (token === "0") return 0;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)$/i.exec(token);
+  if (!m) return null;
+  const v = parseFloat(m[1]);
+  switch (m[2].toLowerCase()) {
+    case "deg": return (v * Math.PI) / 180;
+    case "rad": return v;
+    case "grad": return (v * Math.PI) / 200;
+    case "turn": return v * 2 * Math.PI;
+  }
+  return null;
+}
+
+/** Parses a CSS length-percentage token (`%`, `px`, `rem`, `0`, or simple `calc(...)`) into `{ share, length }`, or `null`. */
+function parseLengthPercent(token) {
+  if (token === "0") return { share: 0, length: 0 };
+  if (/^calc\(/i.test(token) && token.endsWith(")")) {
+    const inner = token.slice(5, -1);
+    const out = { share: 0, length: 0 };
+    let matched = false;
+    for (const [, sign, num, unit] of inner.matchAll(/([+-]?)\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|rem|%)/gi)) {
+      matched = true;
+      const n = sign === "-" ? -parseFloat(num) : parseFloat(num);
+      const u = unit.toLowerCase();
+      if (u === "%") out.share += n / 100;
+      else if (u === "rem") out.length += n * 16;
+      else out.length += n;
+    }
+    return matched ? out : null;
+  }
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|rem|%)$/i.exec(token);
+  if (!m) return null;
+  const v = parseFloat(m[1]);
+  const u = m[2].toLowerCase();
+  if (u === "%") return { share: v / 100, length: 0 };
+  if (u === "rem") return { share: 0, length: v * 16 };
+  return { share: 0, length: v };
+}
+
+/** Parses a gradient color-stop position (`%`, `px`, `rem`, or conic angle) into `{ share, length }`, or `null`. */
+function parseStopPosition(token, conic) {
+  if (conic) {
+    const angle = parseCssAngle(token);
+    if (angle != null) return { share: angle / (2 * Math.PI), length: 0 };
+  }
+  return parseLengthPercent(token);
+}
+
+/** Parses `#hex`, `rgb(...)`, `rgba(...)`, or `"transparent"` to `[r, g, b, a]` for stop cutting, or `null`. */
+function parseGradientColor(color) {
+  const s = color.trim().toLowerCase();
+  if (s === "transparent") return [0, 0, 0, 0];
+  if (s[0] === "#") {
+    const h = s.slice(1);
+    if (h.length === 3 || h.length === 4) {
+      const r = parseInt(h[0] + h[0], 16);
+      const g = parseInt(h[1] + h[1], 16);
+      const b = parseInt(h[2] + h[2], 16);
+      const a = h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1;
+      return [r, g, b, a];
+    }
+    if (h.length === 6 || h.length === 8) {
+      const r = parseInt(h.slice(0, 2), 16);
+      const g = parseInt(h.slice(2, 4), 16);
+      const b = parseInt(h.slice(4, 6), 16);
+      const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+      return [r, g, b, a];
+    }
+    return null;
+  }
+  const m = /^rgba?\(([^)]+)\)$/.exec(s);
+  if (!m) return null;
+  const parts = m[1].replace(/\s*\/\s*/, " ").split(/[\s,]+/).filter(Boolean);
+  if (parts.length < 3) return null;
+  const ch = (raw) => (raw.endsWith("%") ? (parseFloat(raw) / 100) * 255 : parseFloat(raw));
+  const r = ch(parts[0]);
+  const g = ch(parts[1]);
+  const b = ch(parts[2]);
+  const a = parts[3] == null ? 1 : parts[3].endsWith("%") ? parseFloat(parts[3]) / 100 : parseFloat(parts[3]);
+  return [r, g, b, a].every(Number.isFinite) ? [r, g, b, Math.min(1, Math.max(0, a))] : null;
+}
+
+/** Premultiplied sRGB blend of CSS colors `c1` and `c2` at `f` in `0..1`. */
+function mixCssColor(c1, c2, f) {
+  if (f <= 0) return c1;
+  if (f >= 1) return c2;
+  const a = parseGradientColor(c1);
+  const b = parseGradientColor(c2);
+  if (!a || !b) return f < 0.5 ? c1 : c2;
+  const alpha = a[3] * (1 - f) + b[3] * f;
+  if (alpha <= 0) return "rgba(0, 0, 0, 0)";
+  const r = Math.round((a[0] * a[3] * (1 - f) + b[0] * b[3] * f) / alpha);
+  const g = Math.round((a[1] * a[3] * (1 - f) + b[1] * b[3] * f) / alpha);
+  const bl = Math.round((a[2] * a[3] * (1 - f) + b[2] * b[3] * f) / alpha);
+  return alpha >= 1 ? `rgb(${r}, ${g}, ${bl})` : `rgba(${r}, ${g}, ${bl}, ${Math.round(alpha * 1e4) / 1e4})`;
+}
+
+/** Strips optional CSS Color 4 `in <color-space> [<hue-interpolation>]` from a gradient prelude. */
+function stripColorSpace(prelude) {
+  let had = false;
+  const rest = prelude.replace(
+    /(?:^|\s)in\s+[a-z0-9-]+(?:\s+(?:shorter|longer|increasing|decreasing)\s+hue)?(?=\s|$)/i,
+    () => {
+      had = true;
+      return " ";
+    },
+  ).trim();
+  return { rest, had };
+}
+
+/** Parses gradient color-stop arguments (including double-position stops). */
+function parseGradientStops(parts, startIndex, conic) {
+  const stops = [];
+  for (let i = startIndex; i < parts.length; i++) {
+    const tokens = tokenizeTopLevel(parts[i]);
+    if (!tokens.length) continue;
+    // Skip bare transition hints (a single position with no color).
+    if (tokens.length === 1 && parseStopPosition(tokens[0], conic)) continue;
+    const color = tokens[0];
+    if (tokens.length === 1) {
+      stops.push({ color, pos: null });
+    } else {
+      const p0 = parseStopPosition(tokens[1], conic);
+      if (p0) {
+        stops.push({ color, pos: p0 });
+        if (tokens.length >= 3) {
+          const p1 = parseStopPosition(tokens[2], conic);
+          if (p1) stops.push({ color, pos: p1 });
+        }
+      } else {
+        stops.push({ color, pos: null });
+      }
+    }
+  }
+  return stops;
+}
+
+const RADIAL_SIZES = new Set(["closest-side", "closest-corner", "farthest-side", "farthest-corner"]);
+const SIDE_ANGLES = { top: 0, right: Math.PI / 2, bottom: Math.PI, left: (3 * Math.PI) / 2 };
+
+/**
+ * Parses CSS `background-image` gradient layers (`linear-gradient`,
+ * `radial-gradient`, `conic-gradient`, and their `repeating-` forms) into a
+ * cached representation for `paintBackgroundGradients`, or `null` when absent.
+ */
+function parsePaintGradients(value) {
+  if (!value || value === "none" || !/gradient\(/i.test(value)) return null;
+  const layers = [];
+  for (const item of splitTopLevel(value, ",")) {
+    const m = /^(repeating-)?(linear|radial|conic)-gradient\(([\s\S]*)\)$/i.exec(item);
+    if (!m) continue;
+    const repeating = Boolean(m[1]);
+    const kind = m[2].toLowerCase();
+    const parts = splitTopLevel(m[3], ",");
+    if (!parts.length) continue;
+    let startIndex = 0;
+    let layer = null;
+    if (kind === "linear") {
+      let angle = Math.PI;
+      let corner = null;
+      const { rest, had } = stripColorSpace(parts[0]);
+      const tokens = tokenizeTopLevel(rest);
+      if (!tokens.length && had) {
+        startIndex = 1;
+      } else if (tokens.length === 1) {
+        const a = parseCssAngle(tokens[0]);
+        if (a != null) {
+          angle = a;
+          startIndex = 1;
+        }
+      } else if (tokens[0]?.toLowerCase() === "to" && tokens.length >= 2 && tokens.length <= 3) {
+        const sides = tokens.slice(1).map((s) => s.toLowerCase());
+        if (sides.length === 1 && sides[0] in SIDE_ANGLES) {
+          angle = SIDE_ANGLES[sides[0]];
+          startIndex = 1;
+        } else if (sides.length === 2) {
+          const right = sides.includes("right");
+          const left = sides.includes("left");
+          const bottom = sides.includes("bottom");
+          const top = sides.includes("top");
+          if ((right !== left) && (bottom !== top)) {
+            corner = [right, bottom];
+            startIndex = 1;
+          }
+        }
+      }
+      const stops = parseGradientStops(parts, startIndex, false);
+      if (stops.length) layer = { kind, repeating, angle, corner, stops };
+    } else if (kind === "radial") {
+      let circle = false;
+      let size = "farthest-corner";
+      let radii = null;
+      let pos = [{ share: 0.5, length: 0 }, { share: 0.5, length: 0 }];
+      const { rest, had } = stripColorSpace(parts[0]);
+      const tokens = tokenizeTopLevel(rest);
+      const atIdx = tokens.findIndex((t) => t.toLowerCase() === "at");
+      const before = atIdx >= 0 ? tokens.slice(0, atIdx) : tokens;
+      const after = atIdx >= 0 ? tokens.slice(atIdx + 1) : [];
+      let shapeTok = null;
+      let sizeTok = null;
+      const explicit = [];
+      let valid = true;
+      for (const tok of before) {
+        const low = tok.toLowerCase();
+        if ((low === "circle" || low === "ellipse") && !shapeTok) shapeTok = low;
+        else if (RADIAL_SIZES.has(low) && !sizeTok && !explicit.length) sizeTok = low;
+        else {
+          const lp = parseLengthPercent(tok);
+          if (lp && !sizeTok && explicit.length < 2) explicit.push(lp);
+          else {
+            valid = false;
+            break;
+          }
+        }
+      }
+      if (valid && (had || atIdx >= 0 || shapeTok || sizeTok || explicit.length)) {
+        startIndex = 1;
+        if (shapeTok) circle = shapeTok === "circle";
+        else if (explicit.length === 1) circle = true;
+        if (sizeTok) size = sizeTok;
+        else if (explicit.length) radii = explicit;
+        if (after.length) pos = objectPosition(after.join(" "));
+      }
+      const stops = parseGradientStops(parts, startIndex, false);
+      if (stops.length) layer = { kind, repeating, circle, size, radii, pos, stops };
+    } else {
+      let from = 0;
+      let pos = [{ share: 0.5, length: 0 }, { share: 0.5, length: 0 }];
+      const { rest, had } = stripColorSpace(parts[0]);
+      const tokens = tokenizeTopLevel(rest);
+      const atIdx = tokens.findIndex((t) => t.toLowerCase() === "at");
+      const before = atIdx >= 0 ? tokens.slice(0, atIdx) : tokens;
+      const after = atIdx >= 0 ? tokens.slice(atIdx + 1) : [];
+      let parsedFrom = false;
+      let valid = true;
+      if (before.length === 2 && before[0].toLowerCase() === "from") {
+        const a = parseCssAngle(before[1]);
+        if (a != null) {
+          from = a;
+          parsedFrom = true;
+        } else {
+          valid = false;
+        }
+      } else if (before.length > 0) {
+        valid = false;
+      }
+      if (valid && (had || atIdx >= 0 || parsedFrom)) {
+        startIndex = 1;
+        if (after.length) pos = objectPosition(after.join(" "));
+      }
+      const stops = parseGradientStops(parts, startIndex, true);
+      if (stops.length) layer = { kind, repeating, from, pos, stops };
+    }
+    if (layer) layers.push(layer);
+  }
+  return layers.length ? layers : null;
+}
+
+const MAX_GRADIENT_STOPS = 16_384;
+
+/** Resolves a gradient's color stops along a gradient line of length `lineLen` (CSS Images 3). */
+function resolveGradientStops(stops, lineLen, conic) {
+  const out = stops.map(({ color, pos }) => {
+    let t = NaN;
+    if (pos) {
+      if (conic) t = pos.share;
+      else if (lineLen > 0) t = pos.share + pos.length / lineLen;
+      else t = pos.share + (pos.length > 0 ? 1 : pos.length < 0 ? -1 : 0);
+    }
+    return { color, t };
+  });
+  const n = out.length;
+  if (!n) return out;
+  if (Number.isNaN(out[0].t)) out[0].t = 0;
+  if (Number.isNaN(out[n - 1].t)) out[n - 1].t = 1;
+  let max = -Infinity;
+  for (const s of out) {
+    if (!Number.isNaN(s.t)) {
+      if (s.t < max) s.t = max;
+      else max = s.t;
+    }
+  }
+  for (let i = 1; i < n;) {
+    if (!Number.isNaN(out[i].t)) {
+      i += 1;
+      continue;
+    }
+    const start = i - 1;
+    let end = i;
+    while (Number.isNaN(out[end].t)) end += 1;
+    const a = out[start].t;
+    const b = out[end].t;
+    for (let k = i; k < end; k++) {
+      out[k].t = a + ((b - a) * (k - start)) / (end - start);
+    }
+    i = end;
+  }
+  return out;
+}
+
+/** Repeats ascending `stops` across `0..reach` for `repeating-*-gradient`, or returns `stops` when period is degenerate. */
+function repeatGradientStops(stops, reach) {
+  if (stops.length < 2) return stops;
+  const first = stops[0].t;
+  const last = stops[stops.length - 1].t;
+  const period = last - first;
+  if (!(period > 1e-4)) return stops;
+  const kStart = Math.floor((0 - first) / period);
+  const kEnd = Math.ceil((reach - first) / period) - 1;
+  const copies = kEnd - kStart + 1;
+  if (copies <= 0 || copies * stops.length > MAX_GRADIENT_STOPS) return stops;
+  const out = [];
+  let max = -Infinity;
+  for (let k = kStart; k <= kEnd; k++) {
+    const shift = k * period;
+    for (const s of stops) {
+      const t = Math.max(max, s.t + shift);
+      max = t;
+      out.push({ color: s.color, t });
+    }
+  }
+  return out;
+}
+
+/** Cuts ascending `stops` to `[0, reach]` with interpolated endpoint colors and hard-edge preservation. */
+function cutGradientStops(stops, reach) {
+  const n = stops.length;
+  if (!n) return stops;
+  const hair = reach * 1e-6;
+  let start = 0;
+  while (start < n && stops[start].t <= hair) start += 1;
+  let end = 0;
+  while (end < n && stops[end].t < reach - hair) end += 1;
+  const colorAt = (t, next) => {
+    const prev = next > 0 ? stops[next - 1] : null;
+    const curr = next < n ? stops[next] : null;
+    if (prev && curr) {
+      const span = curr.t - prev.t;
+      return span > 0 ? mixCssColor(prev.color, curr.color, Math.min(1, Math.max(0, (t - prev.t) / span))) : prev.color;
+    }
+    return (prev ?? curr).color;
+  };
+  const out = [{ color: colorAt(0, start), t: 0 }];
+  for (let i = start; i < end; i++) out.push(stops[i]);
+  out.push({ color: colorAt(reach, end), t: reach });
+  return out;
+}
+
+/**
+ * Paints parsed CSS `background-image` gradient layers into `dst` over box
+ * `(x, y, w, h)` in CSS bottom-to-top order (caller clips to rounded box).
+ */
+function paintBackgroundGradients(dst, gradients, x, y, w, h) {
+  if (!gradients?.length || !(w > 0 && h > 0)) return;
+  const fillSolid = (color) => {
+    dst.fillStyle = color;
+    dst.fillRect(x, y, w, h);
+  };
+  for (let i = gradients.length - 1; i >= 0; i--) {
+    const g = gradients[i];
+    if (g.stops.length === 1) {
+      fillSolid(g.stops[0].color);
+      continue;
+    }
+    if (g.kind === "linear") {
+      let angle = g.angle;
+      if (g.corner) {
+        const [right, bottom] = g.corner;
+        const a = Math.atan(Math.max(h, 1e-6) / Math.max(w, 1e-6));
+        angle = right ? (bottom ? Math.PI - a : a) : (bottom ? Math.PI + a : 2 * Math.PI - a);
+      }
+      const dx = Math.sin(angle);
+      const dy = -Math.cos(angle);
+      const lineLen = Math.abs(w * dx) + Math.abs(h * dy);
+      if (!(lineLen > 0)) continue;
+      let stops = resolveGradientStops(g.stops, lineLen, false);
+      if (g.repeating) stops = repeatGradientStops(stops, 1);
+      const lo = Math.min(0, stops[0].t);
+      const hi = Math.max(1, stops[stops.length - 1].t);
+      const span = hi - lo;
+      const cx = x + w / 2;
+      const cy = y + h / 2;
+      const half = lineLen / 2;
+      const x0 = cx - dx * half;
+      const y0 = cy - dy * half;
+      const vx = dx * lineLen;
+      const vy = dy * lineLen;
+      const grad = dst.createLinearGradient(x0 + vx * lo, y0 + vy * lo, x0 + vx * hi, y0 + vy * hi);
+      for (const s of stops) grad.addColorStop(Math.min(1, Math.max(0, (s.t - lo) / span)), s.color);
+      dst.fillStyle = grad;
+      dst.fillRect(x, y, w, h);
+    } else if (g.kind === "radial") {
+      const cx = g.pos[0].share * w + g.pos[0].length;
+      const cy = g.pos[1].share * h + g.pos[1].length;
+      let rx, ry;
+      if (g.radii) {
+        rx = g.radii[0].share * w + g.radii[0].length;
+        ry = g.radii.length > 1 ? g.radii[1].share * h + g.radii[1].length : rx;
+      } else {
+        const dxClose = Math.min(Math.abs(cx), Math.abs(w - cx));
+        const dyClose = Math.min(Math.abs(cy), Math.abs(h - cy));
+        const dxFar = Math.max(Math.abs(cx), Math.abs(w - cx));
+        const dyFar = Math.max(Math.abs(cy), Math.abs(h - cy));
+        if (g.circle) {
+          const r = g.size === "closest-side"
+            ? Math.min(dxClose, dyClose)
+            : g.size === "farthest-side"
+              ? Math.max(dxFar, dyFar)
+              : g.size === "closest-corner"
+                ? Math.hypot(dxClose, dyClose)
+                : Math.hypot(dxFar, dyFar);
+          rx = ry = r;
+        } else if (g.size === "closest-side") {
+          rx = dxClose;
+          ry = dyClose;
+        } else if (g.size === "farthest-side") {
+          rx = dxFar;
+          ry = dyFar;
+        } else if (g.size === "closest-corner") {
+          rx = dxClose * Math.SQRT2;
+          ry = dyClose * Math.SQRT2;
+        } else {
+          rx = dxFar * Math.SQRT2;
+          ry = dyFar * Math.SQRT2;
+        }
+      }
+      if (!(rx > 0 && ry > 0)) {
+        fillSolid(g.stops[g.stops.length - 1].color);
+        continue;
+      }
+      let stops = resolveGradientStops(g.stops, rx, false);
+      const dxMax = Math.max(Math.abs(cx), Math.abs(w - cx));
+      const dyMax = Math.max(Math.abs(cy), Math.abs(h - cy));
+      const reach = Math.max(1, Math.hypot(dxMax / rx, dyMax / ry));
+      if (g.repeating) stops = repeatGradientStops(stops, reach);
+      if (stops[stops.length - 1].t <= 0) {
+        fillSolid(stops[stops.length - 1].color);
+        continue;
+      }
+      const outer = Math.max(1, stops[stops.length - 1].t);
+      if (stops[0].t < 0) stops = cutGradientStops(stops, outer);
+      const elliptical = Math.abs(rx - ry) > 1e-6;
+      if (elliptical) {
+        dst.save();
+        dst.translate(x + cx, y + cy);
+        dst.scale(1, ry / rx);
+        const grad = dst.createRadialGradient(0, 0, 0, 0, 0, rx * outer);
+        for (const s of stops) grad.addColorStop(Math.min(1, Math.max(0, s.t / outer)), s.color);
+        dst.fillStyle = grad;
+        const inv = rx / ry;
+        dst.fillRect(-cx, -cy * inv, w, h * inv);
+        dst.restore();
+      } else {
+        const grad = dst.createRadialGradient(x + cx, y + cy, 0, x + cx, y + cy, rx * outer);
+        for (const s of stops) grad.addColorStop(Math.min(1, Math.max(0, s.t / outer)), s.color);
+        dst.fillStyle = grad;
+        dst.fillRect(x, y, w, h);
+      }
+    } else if (typeof dst.createConicGradient === "function") {
+      let stops = resolveGradientStops(g.stops, 0, true);
+      if (g.repeating) stops = repeatGradientStops(stops, 1);
+      if (stops[stops.length - 1].t <= 0) {
+        fillSolid(stops[stops.length - 1].color);
+        continue;
+      }
+      if (stops[0].t >= 1) {
+        fillSolid(stops[0].color);
+        continue;
+      }
+      if (stops[0].t < 0 || stops[stops.length - 1].t > 1) stops = cutGradientStops(stops, 1);
+      const cx = x + g.pos[0].share * w + g.pos[0].length;
+      const cy = y + g.pos[1].share * h + g.pos[1].length;
+      const grad = dst.createConicGradient(g.from - Math.PI / 2, cx, cy);
+      for (const s of stops) grad.addColorStop(Math.min(1, Math.max(0, s.t)), s.color);
+      dst.fillStyle = grad;
+      dst.fillRect(x, y, w, h);
+    }
+  }
+}
+
 /** Post-multiplies affine matrix `m` by a view's `zoom` and `transform`, matching `paintTree`. */
 function stepMatrix(m, at, zoom, x, y, t) {
   let { a, b, c, d, e, f } = m;
@@ -8089,6 +8671,23 @@ class Player {
     return false;
   }
 
+  /** Whether an ancestor of `el` inside the root carries an active CSS `mix-blend-mode`: its backdrop stops inside that blend group (`shareBackdrops`). */
+  blendedAbove(el, cx) {
+    const path = [];
+    let n = el.parentElement;
+    for (; n && n !== this.root; n = n.parentElement) path.push(n);
+    if (!path.length || n !== this.root) return false;
+    let touched = 0;
+    for (let a = this.root; a; a = a.parentElement) touched = this.stampOf(a, touched);
+    for (let i = path.length - 1; i >= 0; i--) {
+      const node = path[i];
+      touched = this.stampOf(node, touched);
+      const { blendMode } = this.paintStyle(node, touched);
+      if (blendMode && canvasBlendOperation(blendMode, cx)) return true;
+    }
+    return false;
+  }
+
   /** The matrix from `el`'s own points (from its top-left) to `host`'s, which holds it: layout and transforms between them. */
   placeIn(el, host) {
     const path = [];
@@ -8185,6 +8784,7 @@ class Player {
       return n > 0 && st !== "none" && st !== "hidden" && visibleColor(col) ? [n, col] : null;
     };
     const bg = cs.backgroundColor;
+    const bgImage = cs.backgroundImage;
     const borders = [
       side(cs.borderTopWidth, cs.borderTopStyle, cs.borderTopColor),
       side(cs.borderRightWidth, cs.borderRightStyle, cs.borderRightColor),
@@ -8206,6 +8806,8 @@ class Player {
       radii: [cs.borderTopLeftRadius, cs.borderTopRightRadius, cs.borderBottomRightRadius, cs.borderBottomLeftRadius]
         .map((v) => parseFloat(v) || 0),
       background: visibleColor(bg) ? bg : null,
+      gradients: bgImage && bgImage !== "none" ? parsePaintGradients(bgImage) : null,
+      backgroundClipText: cs.backgroundClip === "text" || cs.webkitBackgroundClip === "text",
       border,
       borders: border ? null : borders.some(Boolean) ? borders : null,
       outline,
@@ -8223,6 +8825,7 @@ class Player {
       transform: paintTransform(cs, el),
       zoom: zoomIn(cs),
       filter: cs.filter && cs.filter !== "none" ? cs.filter : null,
+      blendMode: cs.mixBlendMode && cs.mixBlendMode !== "normal" ? cs.mixBlendMode : null,
     };
     if (!passing) el._paintStyle = style;
     return style;
@@ -8476,8 +9079,12 @@ class Player {
     const c = (this._sharedBackdrop ??= document.createElement("canvas"));
     const cx = c.getContext("2d");
     const canFilter = Boolean(cx && "filter" in cx);
-    // One under a transform or a filter (where the context applies it) paints its own, in its own coordinates or filter group.
-    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el) && !(canFilter && this.filteredAbove(d.el)));
+    // One under a transform, a filter (where the context applies it), or an active blend mode paints its own, in its own coordinates or isolation group.
+    const apart = due.filter((d) =>
+      !drawn.some((o) => o !== d && meets(d, o)) &&
+      !this.turned(d.el) &&
+      !(canFilter && this.filteredAbove(d.el)) &&
+      !this.blendedAbove(d.el, cx));
     if (apart.length < 2) return;
     for (const set of this.backdropSets(apart)) {
       const { x, y, w, h, at, ratio } = set;
@@ -8594,9 +9201,10 @@ class Player {
   elementBounds(el, cs, base, m, at, x, y, w, h, stop, owner, stamp, applyOwnFilter) {
     const cm = stepMatrix(m, at, cs.zoom, x, y, cs.transform);
     const tinted = el._kind === "image" && Boolean(el._tint && el._src);
+    const hasBg = Boolean((cs.background || (cs.gradients && !cs.backgroundClipText)) && !tinted);
     const isRun = Boolean(el.classList?.contains("nsh-run") && el.textContent);
     const drawsBox = (w > 0 && h > 0 && (
-      (cs.background && !tinted) ||
+      hasBg ||
       tinted ||
       (el.tagName === "IMG" && el.complete && el.naturalWidth) ||
       (el.tagName === "CANVAS" && el.width && el.height && !el._tainted)
@@ -8615,7 +9223,7 @@ class Player {
     }
     let done = false;
     // A clipping box with its own opaque/painted bounds already encloses every descendant.
-    if (cs.clips && cs.background && !tinted && w > 0 && h > 0) {
+    if (cs.clips && hasBg && w > 0 && h > 0) {
       done = !(stop instanceof Map) && Boolean(stop && el.contains?.(stop));
     } else if (el.children?.length) {
       const sub = this.treeBounds(el, base, cm, stop, owner, stamp, at && contentOrigin(el, x, y));
@@ -8688,26 +9296,30 @@ class Player {
 
   /**
    * Backing-store pixel region `{ x, y, w, h, m, filter }` needed to paint
-   * and composite filtered `child` onto `cx`, bounded by its painted area
-   * and the scaled filter outset, intersected with `cx`'s active viewport
-   * while keeping any input halo needed across the viewport edge.
+   * and composite a filtered or blended `child` onto `cx`, bounded by its
+   * painted area and any scaled filter outset, intersected with `cx`'s active
+   * viewport while keeping any input halo needed across the viewport edge.
    */
-  filterRegion(cx, child, cs, base, at, x, y, w, h, stop, owner, stamp) {
+  filterRegion(cx, child, cs, base, at, x, y, w, h, stop, owner, stamp, filter = cs.filter) {
     const cw = cx.canvas?._part?.width ?? cx.canvas?.width ?? 0;
     const ch = cx.canvas?._part?.height ?? cx.canvas?.height ?? 0;
     if (!(cw > 0 && ch > 0)) return null;
     const rawM = cx.getTransform?.() ?? null;
     if (!rawM || !Number.isFinite(rawM.a) || !Number.isFinite(rawM.d)) {
       const dpr = globalThis.devicePixelRatio || 1;
-      return { x: 0, y: 0, w: cw, h: ch, m: null, filter: scaleFilter(cs.filter, dpr, dpr) };
+      return { x: 0, y: 0, w: cw, h: ch, m: null, filter: filter ? scaleFilter(filter, dpr, dpr) : null };
     }
     const m = { a: rawM.a, b: rawM.b || 0, c: rawM.c || 0, d: rawM.d, e: rawM.e || 0, f: rawM.f || 0 };
     const cm = stepMatrix(m, at, cs.zoom, x, y, cs.transform);
-    const sx = Math.hypot(cm.a, cm.b);
-    const sy = Math.hypot(cm.c, cm.d);
-    const scaled = scaleFilter(cs.filter, sx, sy);
-    const out = filterOutset(scaled);
-    if (!out) return { x: 0, y: 0, w: cw, h: ch, m, filter: scaled };
+    let scaled = null;
+    let out = [0, 0, 0, 0];
+    if (filter) {
+      const sx = Math.hypot(cm.a, cm.b);
+      const sy = Math.hypot(cm.c, cm.d);
+      scaled = scaleFilter(filter, sx, sy);
+      out = filterOutset(scaled);
+      if (!out) return { x: 0, y: 0, w: cw, h: ch, m, filter: scaled };
+    }
     const { bounds } = this.elementBounds(child, cs, base, m, at, x, y, w, h, stop, owner, stamp, false);
     if (!bounds) return { empty: true };
     const bx0 = bounds[0] - 1, by0 = bounds[1] - 1, bx1 = bounds[2] + 1, by1 = bounds[3] + 1;
@@ -8778,6 +9390,7 @@ class Player {
       fcx.direction = "ltr";
       fcx.lang = "";
     }
+    fcx.globalCompositeOperation = "source-over";
     c._steady = steady;
     c._letters = cx.canvas._letters;
     c._part = { width: rw, height: rh };
@@ -8786,17 +9399,17 @@ class Player {
 
   /**
    * Paints `node`'s children into `cx`, in points from `base`'s top-left:
-   * backgrounds, rounded corners, borders, outlines, images, canvases (other
-   * shaders' pictures among them), text runs and their clipping, with
-   * their opacities, filters and transforms (perspective as it is at the
-   * transform's origin). Stops at `stop` (returns true); skips `owner`'s own
-   * shader canvas. Gradients and shadows are left out. Boxes are the
-   * window's rectangles where nothing is transformed; from a rotated,
-   * scaled (by a CSS `zoom` too) or skewed view down they are its layout's, drawn through its
-   * matrix, and `within` is where `node`'s content starts in `cx`. `stop`
-   * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
-   * each is called where painting would stop at its element, which leaves
-   * the map; painting stops once the map is empty.
+   * backgrounds, background gradients, rounded corners, borders, outlines,
+   * images, canvases (other shaders' pictures among them), text runs and
+   * their clipping, with their opacities, filters, blend modes and transforms
+   * (perspective as it is at the transform's origin). Stops at `stop` (returns
+   * true); skips `owner`'s own shader canvas. Box shadows and clip paths are
+   * left out. Boxes are the window's rectangles where nothing is transformed;
+   * from a rotated, scaled (by a CSS `zoom` too) or skewed view down they are
+   * its layout's, drawn through its matrix, and `within` is where `node`'s
+   * content starts in `cx`. `stop` can be a `Map` of elements to callbacks
+   * instead (`shareBackdrops`): each is called where painting would stop at
+   * its element, which leaves the map; painting stops once the map is empty.
    */
   paintTree(cx, node, base, opacity, stop, owner, touched = Infinity, within = null) {
     const stops = stop instanceof Map ? stop : null;
@@ -8857,7 +9470,10 @@ class Player {
       }
       const radii = cs.radii.map((v) => Math.min(v, w / 2, h / 2));
       const filter = cs.filter && "filter" in cx ? cs.filter : null;
-      const region = filter ? this.filterRegion(cx, child, cs, base, at, x, y, w, h, stop, owner, stamp) : null;
+      const blendOp = cs.blendMode ? canvasBlendOperation(cs.blendMode, cx) : null;
+      const region = filter || blendOp
+        ? this.filterRegion(cx, child, cs, base, at, x, y, w, h, stop, owner, stamp, filter)
+        : null;
       if (region?.empty) {
         if (stops) {
           for (const [el, snap] of stops) {
@@ -8910,6 +9526,13 @@ class Player {
           dst.fillStyle = cs.background;
           shape();
           dst.fill();
+        }
+        if (cs.gradients && !tinted && !cs.backgroundClipText && w > 0 && h > 0) {
+          dst.save();
+          shape();
+          dst.clip();
+          paintBackgroundGradients(dst, cs.gradients, x, y, w, h);
+          dst.restore();
         }
         if (cs.border) {
           const [bw, color] = cs.border;
@@ -8995,7 +9618,8 @@ class Player {
         cx.rect(scratch.x, scratch.y, scratch.w, scratch.h);
         cx.clip();
         cx.globalAlpha = alpha;
-        cx.filter = scratch.filter;
+        if (scratch.filter) cx.filter = scratch.filter;
+        if (blendOp) cx.globalCompositeOperation = blendOp;
         cx.drawImage(scratch.canvas, 0, 0, scratch.w, scratch.h, scratch.x, scratch.y, scratch.w, scratch.h);
         cx.restore();
       }

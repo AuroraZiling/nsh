@@ -1584,3 +1584,238 @@ test('bounded filter regions preserve overflowing children, clip hidden ones, ha
   assert.equal(got.noFilterPool, null, 'must not allocate scratch canvases when cx lacks filter');
   assert.deepEqual(got.noFilterCenter, [200, 100, 50, 255]);
 });
+
+test('a shader picture paints linear, radial, conic, repeating, and multi-layer CSS gradients', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const rgba = (c, x, y) => pixel(c, x, y).split(',').map(Number);
+
+    // 1. Linear gradients: horizontal, corner direction on non-square box, repeating stripes.
+    const linHost = add(root, [0, 0, 240, 120]);
+    add(linHost, [0, 0, 100, 40], 'background-image:linear-gradient(to right, rgb(255,0,0) 0%, rgb(0,0,255) 100%)');
+    add(linHost, [120, 0, 120, 60], 'background-image:linear-gradient(to bottom right, rgb(255,0,0) 0%, rgb(0,255,0) 50%, rgb(0,0,255) 100%)');
+    add(linHost, [0, 60, 100, 40], 'background-image:repeating-linear-gradient(to right, rgb(255,0,0) 0px 10px, rgb(0,0,255) 10px 20px)');
+    const linPic = picture(linHost, 0);
+    const linear = {
+      left: rgba(linPic, 2, 20),
+      mid: rgba(linPic, 50, 20),
+      right: rgba(linPic, 98, 20),
+      cornerTL: rgba(linPic, 122, 2),
+      cornerCenter: rgba(linPic, 180, 30),
+      cornerBR: rgba(linPic, 238, 58),
+      stripe0: rgba(linPic, 5, 80),
+      stripe1: rgba(linPic, 15, 80),
+      stripe2: rgba(linPic, 25, 80),
+      stripe3: rgba(linPic, 35, 80),
+    };
+    linHost.remove();
+
+    // 2. Radial gradients: circular, elliptical (rx != ry), and repeating rings out to corners.
+    const radHost = add(root, [0, 0, 260, 120]);
+    add(radHost, [0, 0, 100, 100], 'background-image:radial-gradient(circle closest-side at 50% 50%, rgb(255,0,0) 0%, rgb(0,0,255) 100%)');
+    add(radHost, [110, 0, 140, 100], 'background-image:radial-gradient(ellipse 60px 20px at 50% 50%, rgb(255,0,0) 0%, rgb(0,0,255) 100%)');
+    const radPic = picture(radHost, 0);
+    const radial = {
+      circleCenter: rgba(radPic, 50, 50),
+      circleEdge: rgba(radPic, 98, 50),
+      ellipseCenter: rgba(radPic, 180, 50),
+      // 30px right of center is 50% of rx=60px (purple); 30px below center is > ry=20px (pure blue).
+      ellipseXHalf: rgba(radPic, 210, 50),
+      ellipseYOutside: rgba(radPic, 180, 80),
+    };
+    radHost.remove();
+
+    const repRadHost = add(root, [0, 0, 120, 120]);
+    add(repRadHost, [0, 0, 120, 120], 'background-image:repeating-radial-gradient(circle 20px at 50% 50%, rgb(255,0,0) 0px 10px, rgb(0,0,255) 10px 20px)');
+    const repRadPic = picture(repRadHost, 0);
+    const repeatingRadial = {
+      ring0: rgba(repRadPic, 65, 60),
+      ring1: rgba(repRadPic, 75, 60),
+      ring2: rgba(repRadPic, 85, 60),
+      // Corner distance hypot(55, 55) ~= 77.8px -> ring 3 (70..80px, blue).
+      cornerRing: rgba(repRadPic, 5, 5),
+    };
+    repRadHost.remove();
+
+    // 3. Conic and repeating-conic gradients (CSS 0deg = top / 12 o'clock).
+    const conicHost = add(root, [0, 0, 220, 100]);
+    add(conicHost, [0, 0, 100, 100], 'background-image:conic-gradient(from 0deg at 50% 50%, rgb(255,0,0) 0deg 90deg, rgb(0,255,0) 90deg 180deg, rgb(0,0,255) 180deg 270deg, rgb(255,255,0) 270deg 360deg)');
+    add(conicHost, [110, 0, 100, 100], 'background-image:repeating-conic-gradient(from 0deg at 50% 50%, rgb(255,0,0) 0deg 45deg, rgb(0,0,255) 45deg 90deg)');
+    const conicPic = picture(conicHost, 0);
+    const conic = {
+      q1: rgba(conicPic, 75, 25),
+      q2: rgba(conicPic, 75, 75),
+      q3: rgba(conicPic, 25, 75),
+      q4: rgba(conicPic, 25, 25),
+      rep0: rgba(conicPic, 175, 15),
+      rep1: rgba(conicPic, 195, 35),
+      rep2: rgba(conicPic, 195, 65),
+    };
+    conicHost.remove();
+
+    // 4. Multi-layer compositing (bottom-to-top) with rounded corners + background-clip:text skip.
+    const multiHost = add(root, [0, 0, 200, 80]);
+    add(multiHost, [0, 0, 80, 80],
+      'border-radius:20px;background-color:rgb(0,0,255);'
+      + 'background-image:linear-gradient(to right, rgba(255,0,0,0.5) 0% 50%, rgba(0,0,0,0) 50% 100%),'
+      + 'linear-gradient(to bottom, rgba(0,255,0,1) 0% 50%, rgba(0,0,0,0) 50% 100%)');
+    add(multiHost, [100, 0, 80, 80],
+      'background-image:linear-gradient(to right, rgb(255,0,0), rgb(0,0,255));background-clip:text;-webkit-background-clip:text');
+    const multiPic = picture(multiHost, 0);
+    const multi = {
+      roundedCorner: rgba(multiPic, 2, 2),
+      topLeft: rgba(multiPic, 25, 25),
+      topRight: rgba(multiPic, 55, 25),
+      bottomLeft: rgba(multiPic, 25, 55),
+      bottomRight: rgba(multiPic, 55, 55),
+      clipTextBox: rgba(multiPic, 140, 40),
+    };
+    multiHost.remove();
+
+    return { linear, radial, repeatingRadial, conic, multi };
+  `);
+
+  const close = (actual, expected, tol = 6, label = '') => {
+    for (let i = 0; i < 4; i++) assert.ok(Math.abs(actual[i] - expected[i]) <= tol, `${label}[${i}]: ${actual} vs ${expected}`);
+  };
+  close(got.linear.left, [250, 0, 5, 255], 8, 'linear.left');
+  close(got.linear.mid, [128, 0, 128, 255], 8, 'linear.mid');
+  close(got.linear.right, [5, 0, 250, 255], 8, 'linear.right');
+  close(got.linear.cornerTL, [255, 0, 0, 255], 16, 'linear.cornerTL');
+  close(got.linear.cornerCenter, [0, 255, 0, 255], 8, 'linear.cornerCenter');
+  close(got.linear.cornerBR, [0, 0, 255, 255], 16, 'linear.cornerBR');
+  close(got.linear.stripe0, [255, 0, 0, 255], 4, 'linear.stripe0');
+  close(got.linear.stripe1, [0, 0, 255, 255], 4, 'linear.stripe1');
+  close(got.linear.stripe2, [255, 0, 0, 255], 4, 'linear.stripe2');
+  close(got.linear.stripe3, [0, 0, 255, 255], 4, 'linear.stripe3');
+
+  // Pixel (cx, cy) samples at (cx + 0.5, cy + 0.5) at 1x DPR (~2.6% along ry = 20px).
+  close(got.radial.circleCenter, [255, 0, 0, 255], 6, 'radial.circleCenter');
+  close(got.radial.circleEdge, [10, 0, 245, 255], 12, 'radial.circleEdge');
+  close(got.radial.ellipseCenter, [255, 0, 0, 255], 10, 'radial.ellipseCenter');
+  close(got.radial.ellipseXHalf, [128, 0, 128, 255], 8, 'radial.ellipseXHalf');
+  close(got.radial.ellipseYOutside, [0, 0, 255, 255], 4, 'radial.ellipseYOutside');
+
+  close(got.repeatingRadial.ring0, [255, 0, 0, 255], 4, 'repeatingRadial.ring0');
+  close(got.repeatingRadial.ring1, [0, 0, 255, 255], 4, 'repeatingRadial.ring1');
+  close(got.repeatingRadial.ring2, [255, 0, 0, 255], 4, 'repeatingRadial.ring2');
+  close(got.repeatingRadial.cornerRing, [0, 0, 255, 255], 4, 'repeatingRadial.cornerRing');
+
+  close(got.conic.q1, [255, 0, 0, 255], 4, 'conic.q1');
+  close(got.conic.q2, [0, 255, 0, 255], 4, 'conic.q2');
+  close(got.conic.q3, [0, 0, 255, 255], 4, 'conic.q3');
+  close(got.conic.q4, [255, 255, 0, 255], 4, 'conic.q4');
+  close(got.conic.rep0, [255, 0, 0, 255], 4, 'conic.rep0');
+  close(got.conic.rep1, [0, 0, 255, 255], 4, 'conic.rep1');
+  close(got.conic.rep2, [255, 0, 0, 255], 4, 'conic.rep2');
+
+  assert.equal(got.multi.roundedCorner[3], 0, `rounded corner should clip gradients: ${got.multi.roundedCorner}`);
+  close(got.multi.topLeft, [128, 128, 0, 255], 4, 'multi.topLeft');
+  close(got.multi.topRight, [0, 255, 0, 255], 4, 'multi.topRight');
+  close(got.multi.bottomLeft, [128, 0, 128, 255], 4, 'multi.bottomLeft');
+  close(got.multi.bottomRight, [0, 0, 255, 255], 4, 'multi.bottomRight');
+  assert.equal(got.multi.clipTextBox[3], 0, `background-clip:text must not paint box gradient: ${got.multi.clipTextBox}`);
+});
+
+test('a shader picture preserves mix-blend-mode group isolation, filter combination, backdrop scoping, and fast path', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const rgba = (c, x, y) => pixel(c, x, y).split(',').map(Number);
+
+    // 1. No-op fast path: plain views with normal blend mode and no gradients allocate no scratch canvas.
+    player._filterCanvases = undefined;
+    const plainHost = add(root, [0, 0, 60, 60]);
+    add(plainHost, [10, 10, 40, 40], 'background:rgb(100,150,200)');
+    picture(plainHost, 0);
+    const fastPathPool = player._filterCanvases ?? null;
+    plainHost.remove();
+
+    // 2. Blend modes, group isolation, nested blend isolation, and filter + mix-blend-mode combination.
+    const host = add(root, [0, 0, 260, 140]);
+    // Multiply: red (255,0,0) over yellow (255,255,0) => red (255,0,0).
+    add(host, [0, 0, 50, 50], 'background:rgb(255,255,0)');
+    add(host, [0, 0, 50, 50], 'background:rgb(255,0,0);mix-blend-mode:multiply');
+
+    // Screen: red (255,0,0) over blue (0,0,255) => magenta (255,0,255).
+    add(host, [60, 0, 50, 50], 'background:rgb(0,0,255)');
+    add(host, [60, 0, 50, 50], 'background:rgb(255,0,0);mix-blend-mode:screen');
+
+    // Plus-lighter: (100,0,0) + (100,80,0) => (200,80,0).
+    add(host, [120, 0, 50, 50], 'background:rgb(100,80,0)');
+    add(host, [120, 0, 50, 50], 'background:rgb(100,0,0);mix-blend-mode:plus-lighter');
+
+    // Combined filter + mix-blend-mode: brightness(0.5) on (200,0,0) => (100,0,0), screened over (0,0,200) => (100,0,200).
+    add(host, [180, 0, 50, 50], 'background:rgb(0,0,200)');
+    add(host, [180, 0, 50, 50], 'background:rgb(200,0,0);filter:brightness(0.5);mix-blend-mode:screen');
+
+    // Group isolation: overlapping red + green children inside multiply parent over yellow (255,255,0).
+    // Green covers red inside the group, so overlap multiplies green (0,255,0) * yellow (255,255,0) => green (0,255,0).
+    add(host, [0, 70, 100, 60], 'background:rgb(255,255,0)');
+    const iso = add(host, [0, 70, 100, 60], 'mix-blend-mode:multiply');
+    add(iso, [10, 10, 80, 40], 'background:rgb(255,0,0)');
+    add(iso, [30, 15, 40, 30], 'background:rgb(0,255,0)');
+
+    // Nested blend isolation: cyan backdrop -> multiply parent (red bg) -> difference child (white).
+    // Inside parent: difference(white, red) = cyan (0,255,255). Multiplied with cyan backdrop (0,255,255) => cyan (0,255,255).
+    add(host, [120, 70, 100, 60], 'background:rgb(0,255,255)');
+    const nested = add(host, [120, 70, 100, 60], 'background:rgb(255,0,0);mix-blend-mode:multiply');
+    add(nested, [20, 10, 60, 40], 'background:rgb(255,255,255);mix-blend-mode:difference');
+
+    mount(host, 1, 0);
+    await frames(4);
+    const out = host._shaderCanvas;
+    const blends = {
+      multiply: rgba(out, 25, 25),
+      screen: rgba(out, 85, 25),
+      plusLighter: rgba(out, 145, 25),
+      combined: rgba(out, 205, 25),
+      isolatedOverlap: rgba(out, 50, 100),
+      nestedBlend: rgba(out, 170, 100),
+    };
+    player.dropShader(host);
+    host.remove();
+
+    // 3. Backdrops behind vs inside a blended container (shareBackdrops scoping).
+    add(root, [0, 0, 160, 60], 'background:rgb(255,255,0)');
+    add(root, [0, 0, 160, 60], 'background:rgb(255,0,0);mix-blend-mode:multiply');
+    const out1 = shader(add(root, [10, 10, 40, 40]), 1);
+    const out2 = shader(add(root, [90, 10, 40, 40]), 1);
+
+    add(root, [0, 100, 200, 80], 'background:rgb(255,255,0)');
+    const bGroup = add(root, [0, 100, 200, 80], 'mix-blend-mode:multiply');
+    add(bGroup, [0, 0, 100, 80], 'background:rgb(0,255,0)');
+    const inGreen = shader(add(bGroup, [10, 10, 40, 40]), 1);
+    const inYellow = shader(add(bGroup, [120, 10, 40, 40]), 1);
+    add(bGroup, [0, 0, 200, 80], 'background:rgb(0,0,255)');
+
+    player.shaderDraws = () => true;
+    player.moving = undefined;
+    player.shareBackdrops();
+    const shared = [out1, out2, inGreen, inYellow].map((el) => !(el._shader.stale & 2));
+    for (const el of [out1, out2, inGreen, inYellow]) if (el._shader.stale) player.paintInputs(el);
+
+    return {
+      fastPathPool,
+      blends,
+      shared,
+      out1: rgba(out1._shader.pictures[1], 20, 20),
+      out2: rgba(out2._shader.pictures[1], 20, 20),
+      inGreen: rgba(inGreen._shader.pictures[1], 20, 20),
+      inYellow: rgba(inYellow._shader.pictures[1], 20, 20),
+    };
+  `);
+
+  const close = (actual, expected, tol = 3, label = '') => {
+    for (let i = 0; i < 4; i++) assert.ok(Math.abs(actual[i] - expected[i]) <= tol, `${label}[${i}]: ${actual} vs ${expected}`);
+  };
+  assert.equal(got.fastPathPool, null, 'plain views must not allocate scratch canvases');
+  close(got.blends.multiply, [255, 0, 0, 255], 3, 'multiply');
+  close(got.blends.screen, [255, 0, 255, 255], 3, 'screen');
+  close(got.blends.plusLighter, [200, 80, 0, 255], 3, 'plusLighter');
+  close(got.blends.combined, [100, 0, 200, 255], 3, 'combined');
+  close(got.blends.isolatedOverlap, [0, 255, 0, 255], 3, 'isolatedOverlap');
+  close(got.blends.nestedBlend, [0, 255, 255, 255], 3, 'nestedBlend');
+  assert.deepEqual(got.shared, [true, true, false, false]);
+  close(got.out1, [255, 0, 0, 255], 3, 'out1');
+  close(got.out2, [255, 0, 0, 255], 3, 'out2');
+  close(got.inGreen, [0, 255, 0, 255], 3, 'inGreen');
+  close(got.inYellow, [255, 255, 0, 255], 3, 'inYellow');
+});
