@@ -623,7 +623,9 @@ impl Search {
         let doc = state.doc();
         let size = doc.content().size();
         let (from, to) = range.unwrap_or((0, size));
-        let blocks = touched_textblocks(tr, doc);
+        let Some(blocks) = touched_textblocks(tr, doc) else {
+            return self.build(previous.query.clone(), range, state);
+        };
         let inside = |pos: usize, end: usize| {
             blocks
                 .iter()
@@ -663,16 +665,26 @@ impl Search {
 
 /// The content ranges (`start..=end`) of the textblocks of `doc` (the
 /// document after `tr`) that the ranges `tr` changed touch, in order and
-/// without overlaps.
-fn touched_textblocks(tr: &Transaction, doc: &Node) -> Vec<(usize, usize)> {
-    let size = doc.content().size();
+/// without overlaps. Returns `None` if the maps cannot place the old matches.
+fn touched_textblocks(tr: &Transaction, doc: &Node) -> Option<Vec<(usize, usize)>> {
+    let mut size = tr.before().content().size();
     let maps = &tr.mapping.maps;
     let mut changed = Vec::new();
     for (i, map) in maps.iter().enumerate() {
-        map.for_each(|_, _, new_start, new_end| {
+        let mut last = (0, 0);
+        map.for_each(|_, old_end, new_start, new_end| {
+            last = (old_end, new_end);
             let rest = tr.mapping.slice_from_ref(i + 1);
             changed.push((rest.map(new_start, -1), rest.map(new_end, 1)));
         });
+        // The tail past the last changed range should keep its length.
+        // A cut inside a surrogate pair rounds down only in the text.
+        // Check each step as two cuts can cancel but shift matches between them.
+        let next = tr.docs.get(i + 1).unwrap_or(doc).content().size();
+        if size.checked_sub(last.0)? != next.checked_sub(last.1)? {
+            return None;
+        }
+        size = next;
     }
     let mut blocks: Vec<(usize, usize)> = Vec::new();
     for (start, end) in changed {
@@ -689,7 +701,7 @@ fn touched_textblocks(tr: &Transaction, doc: &Node) -> Vec<(usize, usize)> {
     }
     blocks.sort_unstable();
     blocks.dedup();
-    blocks
+    Some(blocks)
 }
 
 /// The match `selection` covers exactly, by its index in `matches`.
@@ -2337,6 +2349,29 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_inside_a_surrogate_pair_keeps_only_the_end_in_range() {
+        let mut s = state(&["😀a", "b"], SearchOptions::default());
+        set(&mut s, SearchQuery::new("$").regexp(true), Some((1, 4)));
+        edit(&mut s, |tr| {
+            tr.delete(2, 3).unwrap();
+        });
+        assert_eq!(text(&s), "a|b");
+        assert_eq!(get_search_state(&s).unwrap().range, Some((1, 3)));
+    }
+
+    #[test]
+    fn opposite_cuts_in_one_transaction_keep_the_middle_match_in_place() {
+        let mut s = state(&["😀", "b", "😀a"], SearchOptions::default());
+        set(&mut s, SearchQuery::new("$").regexp(true), None);
+        edit(&mut s, |tr| {
+            tr.delete(1, 2).unwrap();
+            tr.delete(9, 10).unwrap();
+        });
+        assert_eq!(text(&s), "😀|b|a");
+        assert_eq!(get_search_state(&s).unwrap().matches[1].from, 6);
+    }
+
+    #[test]
     fn random_edits_find_what_a_full_search_finds() {
         let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
         let mut next = |n: usize| {
@@ -2348,6 +2383,7 @@ mod tests {
         for query in [
             SearchQuery::new("ab"),
             SearchQuery::new("a+b?").regexp(true),
+            SearchQuery::new("a*").regexp(true),
         ] {
             let mut s = state(&["ab xab", "b a", "abab"], SearchOptions::default());
             set(&mut s, query, None);
