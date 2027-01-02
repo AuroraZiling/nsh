@@ -9,8 +9,8 @@ import { createContext, runInContext } from "node:vm";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, CLASSES, webBridge } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, CLASSES, webBridge };`)}`
+const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, parsePaintClipPath, applyPaintClipPath, parsePaintShadows, shadowOutset, adjustShadowRadius, paintOuterShadows, paintInsetShadows, CLASSES, webBridge } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, parsePaintClipPath, applyPaintClipPath, parsePaintShadows, shadowOutset, adjustShadowRadius, paintOuterShadows, paintInsetShadows, CLASSES, webBridge };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -8215,6 +8215,442 @@ test("paintTree bounds filter scratch clears and copies to the painted region an
     }
   } finally {
     [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("parsePaintClipPath parses inset, polygon, calc(), percentages, and rejects unsupported shapes", () => {
+  assert.equal(parsePaintClipPath(null), null);
+  assert.equal(parsePaintClipPath(""), null);
+  assert.equal(parsePaintClipPath("none"), null);
+
+  assert.deepEqual(parsePaintClipPath("inset(10px)"), {
+    type: "inset",
+    top: { px: 10, pct: 0 },
+    right: { px: 10, pct: 0 },
+    bottom: { px: 10, pct: 0 },
+    left: { px: 10, pct: 0 },
+    rx: null,
+    ry: null,
+  });
+  assert.deepEqual(parsePaintClipPath("inset(10px 20px)"), {
+    type: "inset",
+    top: { px: 10, pct: 0 },
+    right: { px: 20, pct: 0 },
+    bottom: { px: 10, pct: 0 },
+    left: { px: 20, pct: 0 },
+    rx: null,
+    ry: null,
+  });
+  assert.deepEqual(parsePaintClipPath("inset(10px 20px 30px)"), {
+    type: "inset",
+    top: { px: 10, pct: 0 },
+    right: { px: 20, pct: 0 },
+    bottom: { px: 30, pct: 0 },
+    left: { px: 20, pct: 0 },
+    rx: null,
+    ry: null,
+  });
+  assert.deepEqual(parsePaintClipPath("inset(10% calc(50% - 8px) calc(12px + 25%) 0 round 8px 12px 16px 20px)"), {
+    type: "inset",
+    top: { px: 0, pct: 0.1 },
+    right: { px: -8, pct: 0.5 },
+    bottom: { px: 12, pct: 0.25 },
+    left: { px: 0, pct: 0 },
+    rx: [
+      { px: 8, pct: 0 },
+      { px: 12, pct: 0 },
+      { px: 16, pct: 0 },
+      { px: 20, pct: 0 },
+    ],
+    ry: null,
+  });
+  assert.deepEqual(parsePaintClipPath("inset(5px round 8px/4px)"), {
+    type: "inset",
+    top: { px: 5, pct: 0 },
+    right: { px: 5, pct: 0 },
+    bottom: { px: 5, pct: 0 },
+    left: { px: 5, pct: 0 },
+    rx: Array(4).fill({ px: 8, pct: 0 }),
+    ry: Array(4).fill({ px: 4, pct: 0 }),
+  });
+  assert.equal(parsePaintClipPath("inset(10px round 0px 0px 0px 0px)").rx, null);
+  assert.equal(parsePaintClipPath("inset(10px) border-box").top.px, 10);
+
+  // Nested and multiplicative/divisive calc expressions.
+  const calcClip = parsePaintClipPath("inset(calc((100% - 20px) / 2) calc(2 * (10px + 25%)) calc(50% + -10px) calc(calc(10px + 20%) + 5px))");
+  assert.deepEqual(calcClip.top, { px: -10, pct: 0.5 });
+  assert.deepEqual(calcClip.right, { px: 20, pct: 0.5 });
+  assert.deepEqual(calcClip.bottom, { px: -10, pct: 0.5 });
+  assert.deepEqual(calcClip.left, { px: 15, pct: 0.2 });
+
+  // Polygon with default nonzero, explicit nonzero, and evenodd.
+  assert.deepEqual(parsePaintClipPath("polygon(50% 0%, 100% 100%, 0% 100%)"), {
+    type: "polygon",
+    fillRule: "nonzero",
+    points: [
+      [{ px: 0, pct: 0.5 }, { px: 0, pct: 0 }],
+      [{ px: 0, pct: 1 }, { px: 0, pct: 1 }],
+      [{ px: 0, pct: 0 }, { px: 0, pct: 1 }],
+    ],
+  });
+  assert.equal(parsePaintClipPath("polygon(nonzero, 0px 0px, 100% 0px, 50% 100%)").fillRule, "nonzero");
+  const eo = parsePaintClipPath("polygon(evenodd, 0px 0px, calc(100% - 10px) 0px, 50% 100%)");
+  assert.equal(eo.fillRule, "evenodd");
+  assert.deepEqual(eo.points[1], [{ px: -10, pct: 1 }, { px: 0, pct: 0 }]);
+
+  // Unsupported shapes and malformed expressions return null safely.
+  for (const bad of [
+    "circle(50%)",
+    "ellipse(50% 50%)",
+    "url(#clip)",
+    "inset()",
+    "inset(10em)",
+    "inset(calc(10px / 0))",
+    "inset(calc(10px * 5px))",
+    "polygon(evenodd)",
+    "polygon(10px)",
+    "inset(10px round)",
+  ]) {
+    assert.equal(parsePaintClipPath(bad), null, `expected null for ${bad}`);
+  }
+});
+
+test("parsePaintShadows parses single and multi-layer outer/inset shadows in computed and inline orders", () => {
+  assert.equal(parsePaintShadows(null), null);
+  assert.equal(parsePaintShadows(""), null);
+  assert.equal(parsePaintShadows("none"), null);
+  assert.equal(parsePaintShadows("rgba(0, 0, 0, 0) 0px 4px 12px 2px"), null);
+  assert.equal(parsePaintShadows("rgb(0, 0, 0) 0px 0px 0px 0px"), null);
+
+  // Computed style order: color first, inset last.
+  assert.deepEqual(parsePaintShadows("rgba(0, 0, 0, 0.25) 0px 4px 12px 2px, rgb(255, 0, 0) 0px 0px 0px 4px inset"), [
+    { offsetX: 0, offsetY: 4, blur: 12, spread: 2, color: "rgba(0, 0, 0, 0.25)", inset: false },
+    { offsetX: 0, offsetY: 0, blur: 0, spread: 4, color: "rgb(255, 0, 0)", inset: true },
+  ]);
+
+  // Inline style order: inset first, color last, unitless 0, negative spread.
+  assert.deepEqual(parsePaintShadows("inset 0 2px 4px #ff0000, -4px 6px 8px -2px rgb(0 0 255 / 0.5)"), [
+    { offsetX: 0, offsetY: 2, blur: 4, spread: 0, color: "#ff0000", inset: true },
+    { offsetX: -4, offsetY: 6, blur: 8, spread: -2, color: "rgb(0 0 255 / 0.5)", inset: false },
+  ]);
+
+  // Omitted color uses element color fallback; transparent/negative-blur layers skipped.
+  assert.deepEqual(
+    parsePaintShadows("4px 6px, 0px 2px -4px red, 0px 2px 4px rgb(0 0 0 / 0)", "rgb(10, 20, 30)"),
+    [{ offsetX: 4, offsetY: 6, blur: 0, spread: 0, color: "rgb(10, 20, 30)", inset: false }],
+  );
+});
+
+test("shadowOutset and adjustShadowRadius match CSS Backgrounds 3 bounds and spread radii", () => {
+  assert.deepEqual(shadowOutset(null), [0, 0, 0, 0]);
+  assert.deepEqual(shadowOutset([{ offsetX: 10, offsetY: 10, blur: 8, spread: 4, color: "#000", inset: true }]), [0, 0, 0, 0]);
+  assert.deepEqual(
+    shadowOutset([
+      { offsetX: 10, offsetY: -4, blur: 0, spread: 4, color: "#000", inset: false },
+      { offsetX: -6, offsetY: 8, blur: 5, spread: 2, color: "#000", inset: false },
+    ]),
+    // layer 1: [0, 8, 14, 0]; layer 2: r = 12, [20, 6, 8, 22]
+    [20, 8, 14, 22],
+  );
+
+  // Sharp corner stays sharp for positive spread; small corner uses CSS cubic; large corner adds delta.
+  assert.equal(adjustShadowRadius(0, 10), 0);
+  assert.equal(adjustShadowRadius(5, 10), 13.75);
+  assert.equal(adjustShadowRadius(10, 10), 20);
+  assert.equal(adjustShadowRadius(12, 10), 22);
+  // Negative delta shrinks and clamps at 0.
+  assert.equal(adjustShadowRadius(12, -4), 8);
+  assert.equal(adjustShadowRadius(2, -4), 0);
+  assert.equal(adjustShadowRadius(0, -4), 0);
+});
+
+test("paintStyle caches clipPath, shadows, and transparent borderWidths for .nsh-inset overlays", () => {
+  const { player } = fakePlayer();
+  const el = { classList: { contains: () => false } };
+  let boxShadow = "none";
+  let clipPath = "none";
+  let webkitClipPath = "";
+  let borderTopWidth = "0px";
+  let borderLeftWidth = "0px";
+  let borderTopStyle = "none";
+  let borderLeftStyle = "none";
+  let borderColor = "rgba(0, 0, 0, 0)";
+  let reads = 0;
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => {
+    reads += 1;
+    return {
+      display: "block",
+      opacity: "1",
+      visibility: "visible",
+      backgroundColor: "transparent",
+      color: "rgb(0, 0, 0)",
+      borderTopWidth,
+      borderRightWidth: "0px",
+      borderBottomWidth: "0px",
+      borderLeftWidth,
+      borderTopStyle,
+      borderRightStyle: "none",
+      borderBottomStyle: "none",
+      borderLeftStyle,
+      borderTopColor: borderColor,
+      borderRightColor: borderColor,
+      borderBottomColor: borderColor,
+      borderLeftColor: borderColor,
+      boxShadow,
+      clipPath,
+      webkitClipPath,
+    };
+  };
+  player.paintGen = player.paintReset = 0;
+  try {
+    const empty = player.paintStyle(el, 0);
+    assert.equal(empty.shadows, null);
+    assert.equal(empty.clipPath, null);
+    assert.equal(empty.borderWidths, null);
+    assert.equal(reads, 1);
+
+    // Simulates `.nsh-inset`: border-color is transparent, yet border widths are preserved for inset shadows.
+    boxShadow = "rgb(255, 0, 0) 0px 0px 0px 6px inset";
+    borderTopWidth = "4px";
+    borderLeftWidth = "2px";
+    borderTopStyle = "solid";
+    borderLeftStyle = "solid";
+    clipPath = "";
+    webkitClipPath = "inset(8px round 4px)";
+    player.touchAll([{ type: "attributes", target: el }]);
+    const next = player.paintStyle(el, player.stampOf(el, 0));
+    assert.equal(reads, 2);
+    assert.equal(next.border, null);
+    assert.equal(next.borders, null);
+    assert.deepEqual(next.borderWidths, [4, 0, 0, 2]);
+    assert.equal(next.shadows.length, 1);
+    assert.equal(next.shadows[0].inset, true);
+    assert.equal(next.clipPath.type, "inset");
+    assert.equal(next.clipPath.top.px, 8);
+  } finally {
+    globalThis.getComputedStyle = saved;
+  }
+});
+
+test("paintTree applies clipPath and paints outer/inset shadows in CSS order with CTM scaling and bounded filter regions", () => {
+  const { player } = fakePlayer();
+  const ops = [];
+  const stack = [];
+  let transform = { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 };
+  const makeCx = () => {
+    const cx = {
+      canvas: { width: 400, height: 400, _steady: false, _letters: false },
+      globalAlpha: 1,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 0,
+      shadowColor: "rgba(0, 0, 0, 0)",
+      shadowBlur: 0,
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+      getTransform: () => ({ ...transform }),
+      setTransform(a, b, c, d, e, f) {
+        transform = { a, b, c, d, e, f };
+      },
+      save() {
+        stack.push({
+          transform: { ...transform },
+          fillStyle: this.fillStyle,
+          shadowColor: this.shadowColor,
+          shadowBlur: this.shadowBlur,
+          shadowOffsetX: this.shadowOffsetX,
+          shadowOffsetY: this.shadowOffsetY,
+        });
+        ops.push(["save"]);
+      },
+      restore() {
+        const s = stack.pop();
+        if (s) {
+          transform = s.transform;
+          this.fillStyle = s.fillStyle;
+          this.shadowColor = s.shadowColor;
+          this.shadowBlur = s.shadowBlur;
+          this.shadowOffsetX = s.shadowOffsetX;
+          this.shadowOffsetY = s.shadowOffsetY;
+        }
+        ops.push(["restore"]);
+      },
+      beginPath() { ops.push(["beginPath"]); },
+      rect(x, y, w, h) { ops.push(["rect", x, y, w, h]); },
+      roundRect(x, y, w, h, r) { ops.push(["roundRect", x, y, w, h, r]); },
+      moveTo(x, y) { ops.push(["moveTo", x, y]); },
+      lineTo(x, y) { ops.push(["lineTo", x, y]); },
+      closePath() { ops.push(["closePath"]); },
+      clip(rule) { ops.push(["clip", rule ?? "nonzero"]); },
+      fill(rule) {
+        ops.push(["fill", rule ?? "nonzero", this.fillStyle, this.shadowColor, this.shadowBlur, this.shadowOffsetX, this.shadowOffsetY]);
+      },
+      fillRect(x, y, w, h) { ops.push(["fillRect", x, y, w, h, this.fillStyle]); },
+      stroke() { ops.push(["stroke", this.strokeStyle, this.lineWidth]); },
+    };
+    return cx;
+  };
+
+  const plainChild = {
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 20, height: 20 }),
+  };
+  const styled = {
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 20, top: 30, width: 80, height: 60 }),
+  };
+  const hostInset = {
+    children: [],
+    classList: { contains: (c) => c === "nsh-inset" },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 200 }),
+  };
+  const host = {
+    _inset: hostInset,
+    children: [hostInset, styled],
+    classList: { contains: () => false },
+  };
+  const plainHost = { children: [plainChild], classList: { contains: () => false } };
+
+  const saved = [globalThis.getComputedStyle, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 2;
+  globalThis.getComputedStyle = (el) => {
+    if (el === plainChild) {
+      return {
+        display: "block",
+        opacity: "1",
+        visibility: "visible",
+        backgroundColor: "rgb(10, 20, 30)",
+        borderTopWidth: "0px",
+        overflowX: "visible",
+        overflowY: "visible",
+        boxShadow: "none",
+        clipPath: "none",
+      };
+    }
+    if (el === hostInset) {
+      return {
+        display: "block",
+        opacity: "1",
+        visibility: "visible",
+        backgroundColor: "transparent",
+        borderTopWidth: "4px",
+        borderRightWidth: "4px",
+        borderBottomWidth: "4px",
+        borderLeftWidth: "4px",
+        borderTopStyle: "solid",
+        borderRightStyle: "solid",
+        borderBottomStyle: "solid",
+        borderLeftStyle: "solid",
+        borderTopColor: "transparent",
+        boxShadow: "rgb(255, 0, 0) 0px 0px 0px 4px inset",
+        overflowX: "visible",
+        overflowY: "visible",
+      };
+    }
+    return {
+      display: "block",
+      opacity: "1",
+      visibility: "visible",
+      backgroundColor: "rgba(255, 0, 0, 0.5)",
+      borderTopLeftRadius: "10px",
+      borderTopRightRadius: "10px",
+      borderBottomRightRadius: "10px",
+      borderBottomLeftRadius: "10px",
+      borderTopWidth: "4px",
+      borderRightWidth: "4px",
+      borderBottomWidth: "4px",
+      borderLeftWidth: "4px",
+      borderTopStyle: "solid",
+      borderRightStyle: "solid",
+      borderBottomStyle: "solid",
+      borderLeftStyle: "solid",
+      borderTopColor: "rgb(0, 0, 255)",
+      borderRightColor: "rgb(0, 0, 255)",
+      borderBottomColor: "rgb(0, 0, 255)",
+      borderLeftColor: "rgb(0, 0, 255)",
+      overflowX: "visible",
+      overflowY: "visible",
+      boxShadow: "rgb(0, 255, 0) 0px 0px 0px 2px, rgba(0, 0, 0, 0.5) 4px 6px 8px 0px, rgb(255, 255, 0) 0px 0px 0px 3px inset",
+      clipPath: "polygon(evenodd, 0% 0%, 100% 0%, 100% 100%, 0% 100%)",
+    };
+  };
+  player.paintGen = player.paintReset = 0;
+  try {
+    // Zero-overhead path: no clip calls and only the element's single save/restore.
+    const plainCx = makeCx();
+    player.paintTree(plainCx, plainHost, { left: 0, top: 0 }, 1, null, plainHost, 0);
+    assert.equal(ops.filter(([k]) => k === "clip").length, 0);
+    assert.equal(ops.filter(([k]) => k === "save").length, 1);
+
+    // Styled view: clipPath -> outer shadows (reversed: blurred black first, green ring second) -> background -> inset shadow (inside 4px border) -> border.
+    // Also verifies `host._inset` is skipped when `node === owner`.
+    ops.length = 0;
+    const styledCx = makeCx();
+    player.paintTree(styledCx, host, { left: 0, top: 0 }, 1, null, host, 0);
+
+    const clipIdx = ops.findIndex(([k, r]) => k === "clip" && r === "evenodd");
+    const polyIdx = ops.findIndex(([k]) => k === "closePath");
+    assert.ok(polyIdx > 0 && ops[polyIdx + 1][0] === "clip" && ops[polyIdx + 1][1] === "evenodd", "clipPath applied first with evenodd");
+
+    const fills = ops.filter(([k]) => k === "fill");
+    // 1: blurred outer black shadow (scaled 2x -> shadowBlur=16), 2: hard outer green ring, 3: translucent red bg, 4: hard inset yellow ring (evenodd)
+    assert.equal(fills.length, 4);
+    assert.equal(fills[0][3], "rgba(0, 0, 0, 0.5)");
+    assert.equal(fills[0][4], 16, "shadowBlur scales by 2x CTM");
+    assert.equal(fills[0][6], 12, "shadowOffsetY scales by 2x CTM");
+    assert.equal(fills[1][2], "rgb(0, 255, 0)");
+    assert.equal(fills[2][2], "rgba(255, 0, 0, 0.5)");
+    assert.equal(fills[3][1], "evenodd");
+    assert.equal(fills[3][2], "rgb(255, 255, 0)");
+
+    // Inset shadow clips to padding box [24, 34, 72, 52] with inner radii [6, 6, 6, 6].
+    const insetRound = ops.find(([k, x, y, w, h]) => k === "roundRect" && x === 24 && y === 34 && w === 72 && h === 52);
+    assert.ok(insetRound, "inset shadow clips inside 4px border");
+    assert.deepEqual(insetRound[5], [6, 6, 6, 6]);
+
+    // Border strokes after inset shadow.
+    const strokeIdx = ops.findIndex(([k]) => k === "stroke");
+    const lastFillIdx = ops.map(([k]) => k).lastIndexOf("fill");
+    assert.ok(strokeIdx > lastFillIdx && clipIdx >= 0);
+
+    // Rotated CTM (90deg @ 2x): local shadow offset (4, 6) rotates to (-12, 8).
+    ops.length = 0;
+    transform = { a: 0, b: 2, c: -2, d: 0, e: 0, f: 0 };
+    paintOuterShadows(makeCx(), [{ offsetX: 4, offsetY: 6, blur: 5, spread: 0, color: "rgba(0,0,0,0.5)", inset: false }], 0, 0, 20, 20, [0, 0, 0, 0]);
+    const rotFill = ops.find(([k]) => k === "fill");
+    assert.equal(rotFill[4], 10);
+    assert.equal(rotFill[5], -12, "local +y maps to -x under 90deg rotation");
+
+    // elementBounds expands for outer shadows and clips for clipPath (including empty inset(100%)).
+    const m1 = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+    const shadowOnly = {
+      children: [],
+      classList: { contains: () => false },
+      contains: () => false,
+    };
+    const outerCs = {
+      zoom: 1,
+      transform: null,
+      background: "rgb(255, 0, 0)",
+      shadows: parsePaintShadows("rgba(0, 0, 0, 0.5) 20px 0px 4px 4px"),
+      clipPath: null,
+      clips: false,
+    };
+    const bShadow = player.elementBounds(shadowOnly, outerCs, { left: 0, top: 0 }, m1, null, 50, 50, 40, 40, null, null, 0, false);
+    // r = 10, spread = 4, ox = 20 -> right = 34 => 90 + 34 = 124
+    assert.deepEqual(bShadow.bounds, [50, 36, 124, 104]);
+
+    const emptyClipCs = { ...outerCs, clipPath: parsePaintClipPath("inset(100%)") };
+    const bEmpty = player.elementBounds(shadowOnly, emptyClipCs, { left: 0, top: 0 }, m1, null, 50, 50, 40, 40, null, null, 0, false);
+    assert.equal(bEmpty.bounds, null);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.devicePixelRatio] = saved;
   }
 });
 

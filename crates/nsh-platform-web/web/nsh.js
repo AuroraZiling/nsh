@@ -1653,6 +1653,567 @@ function clipBounds(a, c) {
   return x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null;
 }
 
+/** Whether CSS color string `c` is non-empty and not fully transparent. */
+function isVisiblePaintColor(c) {
+  return Boolean(c) &&
+    c !== "transparent" &&
+    !/rgba\([^)]*,\s*0(?:\.0+)?\)$/.test(c) &&
+    !/\/\s*0(?:\.0+)?%?\s*\)$/.test(c);
+}
+
+/**
+ * Splits `str` on top-level `delim` (outside parentheses). Pass `null` for
+ * `delim` to split on top-level whitespace runs.
+ */
+function splitTopLevel(str, delim) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (depth === 0 && (delim ? ch === delim : /\s/.test(ch))) {
+      const part = str.slice(start, i).trim();
+      if (part) parts.push(part);
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  const tail = str.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
+ * Parses a CSS length expression (`px`, `%`, `0`, or linear `calc(...)`) into
+ * `{ px, pct }` where `pct` is a fraction (`50%` -> `0.5`), or `null` if unsupported.
+ */
+function parseCssLinearLength(token) {
+  const s = token.trim();
+  if (!s) return null;
+  if (!/^calc\(/i.test(s)) {
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)?$/i.exec(s);
+    if (!m) return null;
+    const v = parseFloat(m[1]);
+    if (!Number.isFinite(v)) return null;
+    const unit = m[2]?.toLowerCase();
+    if (unit === "px") return { px: v, pct: 0 };
+    if (unit === "%") return { px: 0, pct: v / 100 };
+    return v === 0 ? { px: 0, pct: 0 } : null;
+  }
+  let pos = 0;
+  const skipWs = () => {
+    while (pos < s.length && /\s/.test(s[pos])) pos += 1;
+  };
+  const parseExpr = () => {
+    let left = parseTerm();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const op = s[pos];
+      if (op !== "+" && op !== "-") break;
+      pos += 1;
+      const right = parseTerm();
+      if (!right) return null;
+      const sign = op === "+" ? 1 : -1;
+      if (left.kind === "num" && right.kind === "num") {
+        left = { kind: "num", v: left.v + sign * right.v };
+      } else {
+        const l = left.kind === "len" ? left : left.v === 0 ? { kind: "len", px: 0, pct: 0 } : null;
+        const r = right.kind === "len" ? right : right.v === 0 ? { kind: "len", px: 0, pct: 0 } : null;
+        if (!l || !r) return null;
+        left = { kind: "len", px: l.px + sign * r.px, pct: l.pct + sign * r.pct };
+      }
+    }
+    return left;
+  };
+  const parseTerm = () => {
+    let left = parseFactor();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const op = s[pos];
+      if (op !== "*" && op !== "/") break;
+      pos += 1;
+      const right = parseFactor();
+      if (!right) return null;
+      if (op === "*") {
+        if (left.kind === "num" && right.kind === "num") {
+          left = { kind: "num", v: left.v * right.v };
+        } else if (left.kind === "num" && right.kind === "len") {
+          left = { kind: "len", px: left.v * right.px, pct: left.v * right.pct };
+        } else if (left.kind === "len" && right.kind === "num") {
+          left = { kind: "len", px: left.px * right.v, pct: left.pct * right.v };
+        } else {
+          return null;
+        }
+      } else {
+        if (right.kind !== "num" || right.v === 0) return null;
+        if (left.kind === "num") left = { kind: "num", v: left.v / right.v };
+        else left = { kind: "len", px: left.px / right.v, pct: left.pct / right.v };
+      }
+    }
+    return left;
+  };
+  const parseFactor = () => {
+    skipWs();
+    if (s[pos] === "+" || s[pos] === "-") {
+      const sign = s[pos++] === "-" ? -1 : 1;
+      const inner = parseFactor();
+      if (!inner) return null;
+      return inner.kind === "num"
+        ? { kind: "num", v: sign * inner.v }
+        : { kind: "len", px: sign * inner.px, pct: sign * inner.pct };
+    }
+    if (/^calc\(/i.test(s.slice(pos))) {
+      pos += 5;
+      const inner = parseExpr();
+      skipWs();
+      if (!inner || s[pos] !== ")") return null;
+      pos += 1;
+      return inner;
+    }
+    if (s[pos] === "(") {
+      pos += 1;
+      const inner = parseExpr();
+      skipWs();
+      if (!inner || s[pos] !== ")") return null;
+      pos += 1;
+      return inner;
+    }
+    const m = /^(\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?([a-z%]*)/i.exec(s.slice(pos));
+    if (!m) return null;
+    pos += m[0].length;
+    const v = parseFloat(m[0]);
+    if (!Number.isFinite(v)) return null;
+    const unit = m[2].toLowerCase();
+    if (unit === "px") return { kind: "len", px: v, pct: 0 };
+    if (unit === "%") return { kind: "len", px: 0, pct: v / 100 };
+    if (!unit) return { kind: "num", v };
+    return null;
+  };
+  const res = parseFactor();
+  skipWs();
+  if (!res || pos !== s.length) return null;
+  if (res.kind === "len") {
+    return Number.isFinite(res.px) && Number.isFinite(res.pct) ? { px: res.px, pct: res.pct } : null;
+  }
+  return res.v === 0 ? { px: 0, pct: 0 } : null;
+}
+
+/** Resolves a parsed CSS linear length against reference dimension `basis`. */
+function resolveClipLength(len, basis) {
+  return len.px + len.pct * basis;
+}
+
+/** Expands 1..4 CSS edge/corner values into a 4-tuple. */
+function expandFour(vals) {
+  if (vals.length === 1) return [vals[0], vals[0], vals[0], vals[0]];
+  if (vals.length === 2) return [vals[0], vals[1], vals[0], vals[1]];
+  if (vals.length === 3) return [vals[0], vals[1], vals[2], vals[1]];
+  if (vals.length === 4) return vals;
+  return null;
+}
+
+/**
+ * Parses a CSS `clip-path` value (`inset(...)` or `polygon(...)`) for
+ * `paintTree`, or returns `null` when `"none"` or unsupported.
+ */
+function parsePaintClipPath(raw) {
+  if (!raw || raw === "none") return null;
+  const trimmed = raw.trim();
+  const fnMatch = /(inset|polygon)\(/i.exec(trimmed);
+  if (!fnMatch) return null;
+  const before = trimmed.slice(0, fnMatch.index).trim();
+  const fn = fnMatch[1].toLowerCase();
+  const argStart = fnMatch.index + fnMatch[0].length;
+  let depth = 1;
+  let argEnd = argStart;
+  while (argEnd < trimmed.length && depth > 0) {
+    const ch = trimmed[argEnd++];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+  }
+  if (depth !== 0) return null;
+  const after = trimmed.slice(argEnd).trim();
+  const boxKeyword = /^(?:border-box|padding-box|content-box|margin-box|fill-box|stroke-box|view-box)?$/i;
+  if (!boxKeyword.test(before) || !boxKeyword.test(after)) return null;
+  const body = trimmed.slice(argStart, argEnd - 1).trim();
+  if (!body) return null;
+
+  if (fn === "inset") {
+    const tokens = splitTopLevel(body, null);
+    if (!tokens || !tokens.length) return null;
+    const roundIdx = tokens.findIndex((t) => t.toLowerCase() === "round");
+    const sideTokens = roundIdx === -1 ? tokens : tokens.slice(0, roundIdx);
+    const sides = sideTokens.map(parseCssLinearLength);
+    if (sides.some((v) => !v)) return null;
+    const edges = expandFour(sides);
+    if (!edges) return null;
+    let rx = null;
+    let ry = null;
+    if (roundIdx !== -1) {
+      const radiiStr = tokens.slice(roundIdx + 1).join(" ").trim();
+      if (!radiiStr) return null;
+      const slashParts = splitTopLevel(radiiStr, "/");
+      if (!slashParts || slashParts.length < 1 || slashParts.length > 2) return null;
+      const parseCornerList = (part) => {
+        const list = splitTopLevel(part, null);
+        if (!list || !list.length) return null;
+        const parsed = list.map(parseCssLinearLength);
+        return parsed.some((v) => !v) ? null : expandFour(parsed);
+      };
+      rx = parseCornerList(slashParts[0]);
+      if (!rx) return null;
+      if (slashParts.length === 2) {
+        ry = parseCornerList(slashParts[1]);
+        if (!ry) return null;
+      }
+      const isZero = (list) => list.every((v) => v.px === 0 && v.pct === 0);
+      if (isZero(rx) && (!ry || isZero(ry))) {
+        rx = null;
+        ry = null;
+      }
+    }
+    return { type: "inset", top: edges[0], right: edges[1], bottom: edges[2], left: edges[3], rx, ry };
+  }
+
+  const parts = splitTopLevel(body, ",");
+  if (!parts || !parts.length) return null;
+  let fillRule = "nonzero";
+  let startIdx = 0;
+  const first = parts[0].toLowerCase();
+  if (first === "nonzero" || first === "evenodd") {
+    fillRule = first;
+    startIdx = 1;
+  }
+  if (startIdx >= parts.length) return null;
+  const points = [];
+  for (let i = startIdx; i < parts.length; i++) {
+    const coords = splitTopLevel(parts[i], null);
+    if (!coords || coords.length !== 2) return null;
+    const lx = parseCssLinearLength(coords[0]);
+    const ly = parseCssLinearLength(coords[1]);
+    if (!lx || !ly) return null;
+    points.push([lx, ly]);
+  }
+  return { type: "polygon", fillRule, points };
+}
+
+/** Applies a parsed `clipPath` to `cx` in the element's local box `[x, y, w, h]`. */
+function applyPaintClipPath(cx, clip, x, y, w, h) {
+  if (clip.type === "inset") {
+    const top = resolveClipLength(clip.top, h);
+    const right = resolveClipLength(clip.right, w);
+    const bottom = resolveClipLength(clip.bottom, h);
+    const left = resolveClipLength(clip.left, w);
+    const rw = Math.max(0, w - left - right);
+    const rh = Math.max(0, h - top - bottom);
+    cx.beginPath();
+    if (clip.rx && rw > 0 && rh > 0) {
+      const radii = [0, 1, 2, 3].map((i) => {
+        const vx = Math.max(0, resolveClipLength(clip.rx[i], rw));
+        const vy = Math.max(0, resolveClipLength((clip.ry || clip.rx)[i], rh));
+        return vx === vy ? vx : { x: vx, y: vy };
+      });
+      cx.roundRect(x + left, y + top, rw, rh, radii);
+    } else {
+      cx.rect(x + left, y + top, rw, rh);
+    }
+    cx.clip();
+    return;
+  }
+  cx.beginPath();
+  for (let i = 0; i < clip.points.length; i++) {
+    const [px, py] = clip.points[i];
+    const vx = x + resolveClipLength(px, w);
+    const vy = y + resolveClipLength(py, h);
+    if (i === 0) cx.moveTo(vx, vy);
+    else cx.lineTo(vx, vy);
+  }
+  cx.closePath();
+  cx.clip(clip.fillRule);
+}
+
+/** Backing-store pixel AABB of a parsed `clipPath`, or `null` when empty. */
+function clipPathBounds(m, clip, x, y, w, h) {
+  if (clip.type === "inset") {
+    const top = resolveClipLength(clip.top, h);
+    const right = resolveClipLength(clip.right, w);
+    const bottom = resolveClipLength(clip.bottom, h);
+    const left = resolveClipLength(clip.left, w);
+    const rw = w - left - right;
+    const rh = h - top - bottom;
+    if (!(rw > 0 && rh > 0)) return null;
+    return boxInPixels(m, x + left, y + top, x + left + rw, y + top + rh);
+  }
+  if (clip.points.length < 3) return null;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const [px, py] of clip.points) {
+    const vx = x + resolveClipLength(px, w);
+    const vy = y + resolveClipLength(py, h);
+    if (vx < minX) minX = vx;
+    if (vy < minY) minY = vy;
+    if (vx > maxX) maxX = vx;
+    if (vy > maxY) maxY = vy;
+  }
+  return maxX > minX && maxY > minY ? boxInPixels(m, minX, minY, maxX, maxY) : null;
+}
+
+/**
+ * Parses a CSS `box-shadow` value into an array of shadow layers
+ * `{ offsetX, offsetY, blur, spread, color, inset }`, or `null` when empty/none.
+ */
+function parsePaintShadows(raw, fallbackColor = "rgb(0, 0, 0)") {
+  if (!raw || raw === "none") return null;
+  const layers = splitTopLevel(raw, ",");
+  if (!layers || !layers.length) return null;
+  const out = [];
+  const lenRe = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?$/i;
+  for (const layer of layers) {
+    const tokens = splitTopLevel(layer, null);
+    if (!tokens || tokens.length < 2) continue;
+    let inset = false;
+    let color = null;
+    const lens = [];
+    let valid = true;
+    for (const tok of tokens) {
+      if (tok.toLowerCase() === "inset") {
+        if (inset) {
+          valid = false;
+          break;
+        }
+        inset = true;
+        continue;
+      }
+      const lm = lenRe.exec(tok);
+      if (lm && (lm[2] || parseFloat(lm[1]) === 0)) {
+        lens.push(parseFloat(lm[1]) || 0);
+        continue;
+      }
+      if (color !== null) {
+        valid = false;
+        break;
+      }
+      color = tok;
+    }
+    if (!valid || lens.length < 2 || lens.length > 4) continue;
+    const [offsetX, offsetY, blur = 0, spread = 0] = lens;
+    if (blur < 0) continue;
+    const resolvedColor = color ?? fallbackColor;
+    if (!isVisiblePaintColor(resolvedColor)) continue;
+    if (blur === 0 && spread <= 0 && offsetX === 0 && offsetY === 0) continue;
+    out.push({ offsetX, offsetY, blur, spread, color: resolvedColor, inset });
+  }
+  return out.length ? out : null;
+}
+
+/**
+ * Local-point outset `[left, top, right, bottom]` added by outer box shadows
+ * (for bounding filtered ancestors so shadows are not cropped).
+ */
+function shadowOutset(shadows) {
+  let left = 0, top = 0, right = 0, bottom = 0;
+  if (!shadows) return [0, 0, 0, 0];
+  for (const s of shadows) {
+    if (s.inset) continue;
+    const r = s.blur > 0 ? Math.ceil(s.blur * 2) + 2 : 0;
+    left = Math.max(left, r + s.spread - s.offsetX);
+    right = Math.max(right, r + s.spread + s.offsetX);
+    top = Math.max(top, r + s.spread - s.offsetY);
+    bottom = Math.max(bottom, r + s.spread + s.offsetY);
+  }
+  return [left, top, right, bottom];
+}
+
+/** Adjusts corner radius `r` by signed spread `delta` per CSS Backgrounds 3 §7.1.1. */
+function adjustShadowRadius(r, delta) {
+  if (delta <= 0) return Math.max(0, r + delta);
+  if (r <= 0) return 0;
+  if (r >= delta) return r + delta;
+  const ratio = r / delta - 1;
+  return r + delta * (1 + ratio * ratio * ratio);
+}
+
+/** Adjusts a 4-corner radii array (numbers or `{ x, y }`) by signed spread `delta`. */
+function adjustRadii(radii, delta) {
+  if (delta === 0) return radii;
+  return radii.map((r) => {
+    if (typeof r === "number") return adjustShadowRadius(r, delta);
+    const rx = adjustShadowRadius(r.x, delta);
+    const ry = adjustShadowRadius(r.y, delta);
+    return rx === ry ? rx : { x: rx, y: ry };
+  });
+}
+
+/** Padding-box inner corner radii after subtracting per-side border widths `[t, r, b, l]`. */
+function insetRadii(radii, bw) {
+  if (!bw) return radii;
+  const [bt, br, bb, bl] = bw;
+  const pairs = [
+    [Math.max(0, radii[0] - bl), Math.max(0, radii[0] - bt)],
+    [Math.max(0, radii[1] - br), Math.max(0, radii[1] - bt)],
+    [Math.max(0, radii[2] - br), Math.max(0, radii[2] - bb)],
+    [Math.max(0, radii[3] - bl), Math.max(0, radii[3] - bb)],
+  ];
+  return pairs.map(([rx, ry]) => (rx === ry ? rx : { x: rx, y: ry }));
+}
+
+/** Current CTM and geometric pixel scale for scaling Canvas 2D device-pixel shadows. */
+function paintShadowTransform(cx) {
+  const raw = cx.getTransform?.();
+  const m = raw && Number.isFinite(raw.a) && Number.isFinite(raw.d)
+    ? { a: raw.a, b: raw.b || 0, c: raw.c || 0, d: raw.d }
+    : { a: globalThis.devicePixelRatio || 1, b: 0, c: 0, d: globalThis.devicePixelRatio || 1 };
+  const sx = Math.hypot(m.a, m.b);
+  const sy = Math.hypot(m.c, m.d);
+  return { m, scale: Math.sqrt(sx * sy) };
+}
+
+/**
+ * Paints outer `box-shadow` layers in CSS bottom-to-top order, clipped strictly
+ * outside the element's own border box so translucent backgrounds never darken.
+ */
+function paintOuterShadows(cx, shadows, x, y, w, h, radii) {
+  let hasOuter = false;
+  let minX = x - 2, minY = y - 2, maxX = x + w + 2, maxY = y + h + 2;
+  for (const s of shadows) {
+    if (s.inset) continue;
+    const sw = w + 2 * s.spread;
+    const sh = h + 2 * s.spread;
+    if (!(sw > 0 && sh > 0)) continue;
+    hasOuter = true;
+    const sx = x - s.spread;
+    const sy = y - s.spread;
+    const reach = s.blur > 0 ? Math.ceil(s.blur * 2) + 4 : 2;
+    minX = Math.min(minX, sx + s.offsetX - reach);
+    minY = Math.min(minY, sy + s.offsetY - reach);
+    maxX = Math.max(maxX, sx + sw + s.offsetX + reach);
+    maxY = Math.max(maxY, sy + sh + s.offsetY + reach);
+  }
+  if (!hasOuter) return;
+  let tm = null;
+  cx.save();
+  cx.beginPath();
+  cx.rect(minX, minY, maxX - minX, maxY - minY);
+  cx.roundRect(x, y, w, h, radii);
+  cx.clip("evenodd");
+  for (let i = shadows.length - 1; i >= 0; i--) {
+    const s = shadows[i];
+    if (s.inset) continue;
+    const sx = x - s.spread;
+    const sy = y - s.spread;
+    const sw = w + 2 * s.spread;
+    const sh = h + 2 * s.spread;
+    if (!(sw > 0 && sh > 0)) continue;
+    const sr = adjustRadii(radii, s.spread);
+    if (s.blur === 0) {
+      cx.fillStyle = s.color;
+      cx.beginPath();
+      cx.roundRect(sx + s.offsetX, sy + s.offsetY, sw, sh, sr);
+      cx.fill();
+      continue;
+    }
+    tm ??= paintShadowTransform(cx);
+    if (!(tm.scale > 0)) continue;
+    const { m, scale } = tm;
+    // Shift the opaque caster outside the clip rect and offset its shadow back into place.
+    const farX = Math.max(0, maxX - sx) + 64;
+    cx.save();
+    cx.fillStyle = "#000";
+    cx.shadowColor = s.color;
+    cx.shadowBlur = s.blur * scale;
+    cx.shadowOffsetX = m.a * (s.offsetX - farX) + m.c * s.offsetY;
+    cx.shadowOffsetY = m.b * (s.offsetX - farX) + m.d * s.offsetY;
+    cx.beginPath();
+    cx.roundRect(sx + farX, sy, sw, sh, sr);
+    cx.fill();
+    cx.restore();
+  }
+  cx.restore();
+}
+
+/**
+ * Paints inset `box-shadow` layers in CSS bottom-to-top order, clipped to the
+ * element's inner padding box (border widths subtracted, radii adjusted).
+ */
+function paintInsetShadows(cx, shadows, x, y, w, h, radii, borderWidths) {
+  let hasInset = false;
+  for (const s of shadows) {
+    if (s.inset) {
+      hasInset = true;
+      break;
+    }
+  }
+  if (!hasInset) return;
+  const [bt, br, bb, bl] = borderWidths ?? [0, 0, 0, 0];
+  const px = x + bl;
+  const py = y + bt;
+  const pw = w - bl - br;
+  const ph = h - bt - bb;
+  if (!(pw > 0 && ph > 0)) return;
+  const pRadii = insetRadii(radii, borderWidths);
+  let tm = null;
+  cx.save();
+  cx.beginPath();
+  cx.roundRect(px, py, pw, ph, pRadii);
+  cx.clip();
+  for (let i = shadows.length - 1; i >= 0; i--) {
+    const s = shadows[i];
+    if (!s.inset) continue;
+    const hx = px + s.spread;
+    const hy = py + s.spread;
+    const hw = pw - 2 * s.spread;
+    const hh = ph - 2 * s.spread;
+    if (!(hw > 0 && hh > 0)) {
+      cx.fillStyle = s.color;
+      cx.fillRect(px, py, pw, ph);
+      continue;
+    }
+    const hRadii = adjustRadii(pRadii, -s.spread);
+    if (s.blur === 0) {
+      const ox = hx + s.offsetX;
+      const oy = hy + s.offsetY;
+      const fx0 = Math.min(px, ox) - 2;
+      const fy0 = Math.min(py, oy) - 2;
+      const fx1 = Math.max(px + pw, ox + hw) + 2;
+      const fy1 = Math.max(py + ph, oy + hh) + 2;
+      cx.fillStyle = s.color;
+      cx.beginPath();
+      cx.rect(fx0, fy0, fx1 - fx0, fy1 - fy0);
+      cx.roundRect(ox, oy, hw, hh, hRadii);
+      cx.fill("evenodd");
+      continue;
+    }
+    tm ??= paintShadowTransform(cx);
+    if (!(tm.scale > 0)) continue;
+    const { m, scale } = tm;
+    const pad = Math.ceil(s.blur * 2) + Math.max(Math.abs(s.offsetX), Math.abs(s.offsetY)) + 16;
+    const fx0 = Math.min(px, hx) - pad;
+    const fy0 = Math.min(py, hy) - pad;
+    const fx1 = Math.max(px + pw, hx + hw) + pad;
+    const fy1 = Math.max(py + ph, hy + hh) + pad;
+    // Shift the outer frame outside the padding clip and cast its blurred shadow back onto the hole.
+    const farX = px + pw - fx0 + 64;
+    cx.save();
+    cx.fillStyle = "#000";
+    cx.shadowColor = s.color;
+    cx.shadowBlur = s.blur * scale;
+    cx.shadowOffsetX = m.a * (s.offsetX - farX) + m.c * s.offsetY;
+    cx.shadowOffsetY = m.b * (s.offsetX - farX) + m.d * s.offsetY;
+    cx.beginPath();
+    cx.rect(fx0 + farX, fy0, fx1 - fx0, fy1 - fy0);
+    cx.roundRect(hx + farX, hy, hw, hh, hRadii);
+    cx.fill("evenodd");
+    cx.restore();
+  }
+  cx.restore();
+}
+
 /**
  * `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where
  * its parent's content starts (`contentOrigin`). All in `el`'s own points: a
@@ -8179,10 +8740,9 @@ class Player {
     const kept = passing ? null : el._paintStyle;
     if (kept && kept.stamp >= touched && kept.stamp >= this.paintReset) return kept;
     const cs = getComputedStyle(el);
-    const visibleColor = (c) => c && c !== "transparent" && !/rgba\([^)]*,\s*0\)$/.test(c);
     const side = (w, st, col) => {
       const n = parseFloat(w) || 0;
-      return n > 0 && st !== "none" && st !== "hidden" && visibleColor(col) ? [n, col] : null;
+      return n > 0 && st !== "none" && st !== "hidden" && isVisiblePaintColor(col) ? [n, col] : null;
     };
     const bg = cs.backgroundColor;
     const borders = [
@@ -8195,9 +8755,24 @@ class Player {
       ? borders[0]
       : null;
     const ow = parseFloat(cs.outlineWidth) || 0;
-    const outline = ow > 0 && cs.outlineStyle !== "none" && cs.outlineStyle !== "hidden" && visibleColor(cs.outlineColor)
+    const outline = ow > 0 && cs.outlineStyle !== "none" && cs.outlineStyle !== "hidden" && isVisiblePaintColor(cs.outlineColor)
       ? [ow, cs.outlineColor, parseFloat(cs.outlineOffset) || 0]
       : null;
+    const shadowRaw = cs.boxShadow;
+    const shadows = shadowRaw && shadowRaw !== "none" ? parsePaintShadows(shadowRaw, cs.color) : null;
+    let borderWidths = null;
+    if (shadows?.some((s) => s.inset)) {
+      const bw = (w, st) => (st !== "none" && st !== "hidden" ? parseFloat(w) || 0 : 0);
+      const bws = [
+        bw(cs.borderTopWidth, cs.borderTopStyle),
+        bw(cs.borderRightWidth, cs.borderRightStyle),
+        bw(cs.borderBottomWidth, cs.borderBottomStyle),
+        bw(cs.borderLeftWidth, cs.borderLeftStyle),
+      ];
+      if (bws.some((n) => n > 0)) borderWidths = bws;
+    }
+    const clipRaw = cs.clipPath || cs.webkitClipPath;
+    const clipPath = clipRaw && clipRaw !== "none" ? parsePaintClipPath(clipRaw) : null;
     const style = {
       stamp: this.paintGen,
       shown: cs.display !== "none",
@@ -8205,10 +8780,13 @@ class Player {
       hidden: cs.visibility === "hidden",
       radii: [cs.borderTopLeftRadius, cs.borderTopRightRadius, cs.borderBottomRightRadius, cs.borderBottomLeftRadius]
         .map((v) => parseFloat(v) || 0),
-      background: visibleColor(bg) ? bg : null,
+      background: isVisiblePaintColor(bg) ? bg : null,
       border,
       borders: border ? null : borders.some(Boolean) ? borders : null,
+      borderWidths,
       outline,
+      shadows,
+      clipPath,
       clips: cs.overflowX !== "visible" || cs.overflowY !== "visible",
       // Empty beside a setting the shorthand has no place for (`font-variant-numeric`).
       font: cs.font || longhandFont(cs),
@@ -8598,6 +9176,7 @@ class Player {
     const drawsBox = (w > 0 && h > 0 && (
       (cs.background && !tinted) ||
       tinted ||
+      Boolean(cs.shadows) ||
       (el.tagName === "IMG" && el.complete && el.naturalWidth) ||
       (el.tagName === "CANVAS" && el.width && el.height && !el._tainted)
     )) || Boolean(cs.border || cs.borders);
@@ -8613,6 +9192,12 @@ class Player {
     } else if (drawsBox) {
       bounds = boxInPixels(cm, x, y, x + w, y + h);
     }
+    if (w > 0 && h > 0 && cs.shadows) {
+      const out = shadowOutset(cs.shadows);
+      if (out[0] || out[1] || out[2] || out[3]) {
+        bounds = unionBounds(bounds, boxInPixels(cm, x - out[0], y - out[1], x + w + out[2], y + h + out[3]));
+      }
+    }
     let done = false;
     // A clipping box with its own opaque/painted bounds already encloses every descendant.
     if (cs.clips && cs.background && !tinted && w > 0 && h > 0) {
@@ -8624,6 +9209,9 @@ class Player {
         : sub.bounds;
       bounds = unionBounds(bounds, childBounds);
       done = sub.done;
+    }
+    if (cs.clipPath && bounds) {
+      bounds = clipBounds(bounds, clipPathBounds(cm, cs.clipPath, x, y, w, h));
     }
     if (applyOwnFilter && cs.filter && bounds) {
       const sx = Math.hypot(cm.a, cm.b);
@@ -8650,6 +9238,7 @@ class Player {
       if (node._kind === "image" && node._tint && node._src && (child === node._img || (child === node._ph && node._loaded))) continue;
       if (child._shaderOutput && (child.parentElement === owner || (child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx")))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
+      if (child === node._inset && node === owner) continue;
       if (veiled && !child.classList.contains("nsh-fx-out")) continue;
       const stamp = this.stampOf(child, touched);
       const cs = this.paintStyle(child, stamp);
@@ -8786,17 +9375,18 @@ class Player {
 
   /**
    * Paints `node`'s children into `cx`, in points from `base`'s top-left:
-   * backgrounds, rounded corners, borders, outlines, images, canvases (other
-   * shaders' pictures among them), text runs and their clipping, with
-   * their opacities, filters and transforms (perspective as it is at the
-   * transform's origin). Stops at `stop` (returns true); skips `owner`'s own
-   * shader canvas. Gradients and shadows are left out. Boxes are the
-   * window's rectangles where nothing is transformed; from a rotated,
-   * scaled (by a CSS `zoom` too) or skewed view down they are its layout's, drawn through its
-   * matrix, and `within` is where `node`'s content starts in `cx`. `stop`
-   * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
-   * each is called where painting would stop at its element, which leaves
-   * the map; painting stops once the map is empty.
+   * backgrounds, outer and inset box shadows, rounded corners, borders,
+   * outlines, images, canvases (other shaders' pictures among them), text runs,
+   * overflow clipping and CSS `clip-path` (`inset()`, `polygon()`), with their
+   * opacities, filters and transforms (perspective as it is at the transform's
+   * origin). Stops at `stop` (returns true); skips `owner`'s own shader canvas.
+   * Gradients are left out. Boxes are the window's rectangles where nothing is
+   * transformed; from a rotated, scaled (by a CSS `zoom` too) or skewed view
+   * down they are its layout's, drawn through its matrix, and `within` is where
+   * `node`'s content starts in `cx`. `stop` can be a `Map` of elements to
+   * callbacks instead (`shareBackdrops`): each is called where painting would
+   * stop at its element, which leaves the map; painting stops once the map is
+   * empty.
    */
   paintTree(cx, node, base, opacity, stop, owner, touched = Infinity, within = null) {
     const stops = stop instanceof Map ? stop : null;
@@ -8813,6 +9403,7 @@ class Player {
       if (node._kind === "image" && node._tint && node._src && (child === node._img || (child === node._ph && node._loaded))) continue;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
+      if (child === node._inset && node === owner) continue;
       // An effect's output shows in place of its children.
       if (veiled && !child.classList.contains("nsh-fx-out")) continue;
       const stamp = this.stampOf(child, touched);
@@ -8904,13 +9495,16 @@ class Player {
         }
         const groupAlpha = scratch ? 1 : alpha;
         dst.globalAlpha = groupAlpha;
+        if (cs.clipPath) applyPaintClipPath(dst, cs.clipPath, x, y, w, h);
         // `applyTint` puts `background-color` on the view to feed its CSS mask.
         const tinted = child._kind === "image" && Boolean(child._tint && child._src);
+        if (cs.shadows && w > 0 && h > 0) paintOuterShadows(dst, cs.shadows, x, y, w, h, radii);
         if (cs.background && !tinted) {
           dst.fillStyle = cs.background;
           shape();
           dst.fill();
         }
+        if (cs.shadows && w > 0 && h > 0) paintInsetShadows(dst, cs.shadows, x, y, w, h, radii, cs.borderWidths);
         if (cs.border) {
           const [bw, color] = cs.border;
           dst.strokeStyle = color;

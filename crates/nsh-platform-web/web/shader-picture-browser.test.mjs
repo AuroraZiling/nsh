@@ -1584,3 +1584,256 @@ test('bounded filter regions preserve overflowing children, clip hidden ones, ha
   assert.equal(got.noFilterPool, null, 'must not allocate scratch canvases when cx lacks filter');
   assert.deepEqual(got.noFilterCenter, [200, 100, 50, 255]);
 });
+
+test('a shader effect preserves outer box shadows without inner bleed, across layers, and at scaled resolution', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const differPremul = (a, b) => {
+      const p = data(a), q = data(b);
+      if (p.length !== q.length) return 'sizes';
+      let most = 0;
+      for (let i = 0; i < p.length; i += 4) {
+        const pa = p[i + 3], qa = q[i + 3];
+        most = Math.max(most, Math.abs(pa - qa));
+        for (let c = 0; c < 3; c++) {
+          most = Math.max(most, Math.abs(Math.round(p[i + c] * pa / 255) - Math.round(q[i + c] * qa / 255)));
+        }
+      }
+      return most;
+    };
+
+    // 1. Translucent background with blurred outer shadow: zero blue bleed inside the box.
+    const host = add(root, [0, 0, 240, 140]);
+    add(host, [20, 20, 50, 40], 'background:rgba(255,0,0,0.5);box-shadow:0px 10px 10px 4px rgba(0,0,255,0.8)');
+    // 2. Transparent box with hard spread ring and rounded corners.
+    add(host, [110, 20, 40, 40], 'background:transparent;border-radius:10px;box-shadow:0px 0px 0px 6px rgb(0,255,0)');
+    // 3. Multi-layer outer shadows (first layer on top of second layer).
+    add(host, [180, 20, 30, 30], 'background:rgb(255,255,255);box-shadow:0px 0px 0px 4px rgb(255,0,0), 0px 0px 0px 10px rgb(0,0,255)');
+    mount(host, 1, 0);
+    await frames(4);
+    const out = host._shaderCanvas;
+    const rgba = (x, y) => pixel(out, x, y).split(',').map(Number);
+    const basic = {
+      translucentCenter: rgba(45, 40),
+      translucentShadowBelow: rgba(45, 68),
+      translucentFarAbove: rgba(45, 2),
+      ringCenter: rgba(130, 40),
+      ringEdge: rgba(153, 40),
+      ringFar: rgba(162, 40),
+      multiInner: rgba(212, 35),
+      multiOuter: rgba(217, 35),
+    };
+    player.dropShader(host);
+    host.remove();
+
+    // 4. HiDPI renderScale: 2 and CSS transform: scale(2) scale shadowBlur and shadowOffset.
+    const shadowRef = (w, h, k, blurPx, oxPx, oyPx) => {
+      const c = document.createElement('canvas');
+      c.width = Math.round(w * k);
+      c.height = Math.round(h * k);
+      const g = c.getContext('2d');
+      g.setTransform(k, 0, 0, k, 0, 0);
+      g.save();
+      g.beginPath();
+      g.rect(0, 0, w, h);
+      g.roundRect(30, 30, 40, 40, [0, 0, 0, 0]);
+      g.clip('evenodd');
+      g.fillStyle = '#000';
+      g.shadowColor = 'rgba(0, 0, 0, 0.8)';
+      g.shadowBlur = blurPx;
+      g.shadowOffsetX = oxPx - 300 * k;
+      g.shadowOffsetY = oyPx;
+      g.beginPath();
+      g.roundRect(330, 30, 40, 40, [0, 0, 0, 0]);
+      g.fill();
+      g.restore();
+      g.fillStyle = 'rgb(255, 0, 0)';
+      g.fillRect(30, 30, 40, 40);
+      return c;
+    };
+
+    const hiHost = add(root, [0, 0, 120, 120]);
+    add(hiHost, [30, 30, 40, 40], 'background:rgb(255,0,0);box-shadow:8px 6px 8px 0px rgba(0,0,0,0.8)');
+    const head = '#version 300 es\\nprecision highp float;';
+    player.view = () => hiHost;
+    player.op_sh(['sh', 1, {
+      key: 'copy0-shadow-hi', role: 1, overflow: 0, renderScale: 2, words: [], slots: [], animated: false, progress: 0,
+      pictures: [['t', 0]],
+      vs: head + 'out vec2 uv; void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);'
+        + 'uv = vec2(p.x, 1.0 - p.y); gl_Position = vec4(p * 2.0 - 1.0, 0, 1); }',
+      fs: head + 'in vec2 uv; out vec4 o; uniform sampler2D t; void main() { o = texture(t, uv); }',
+    }]);
+    await frames(4);
+    const hiOut = hiHost._shaderCanvas;
+    const hiK = hiOut.width / 120;
+    const renderScaled = {
+      k: hiK,
+      diff: differPremul(hiOut, shadowRef(120, 120, hiK, 8 * hiK, 8 * hiK, 6 * hiK)),
+      vsUnscaled: differPremul(hiOut, shadowRef(120, 120, hiK, 8, 8, 6)),
+    };
+    player.dropShader(hiHost);
+    hiHost.remove();
+
+    const tHost = add(root, [0, 0, 120, 120]);
+    const scaled = add(tHost, [0, 0, 60, 60], 'transform-origin:0 0;transform:scale(2)');
+    add(scaled, [15, 15, 20, 20], 'background:rgb(255,0,0);box-shadow:4px 3px 4px 0px rgba(0,0,0,0.8)');
+    mount(tHost, 1, 0);
+    await frames(4);
+    const tOut = tHost._shaderCanvas;
+    const tK = tOut.width / 120;
+    const transformScaled = {
+      diff: differPremul(tOut, shadowRef(120, 120, tK, 8 * tK, 8 * tK, 6 * tK)),
+      vsUnscaled: differPremul(tOut, shadowRef(120, 120, tK, 4 * tK, 4 * tK, 3 * tK)),
+    };
+    player.dropShader(tHost);
+    tHost.remove();
+
+    return { basic, renderScaled, transformScaled };
+  `);
+  const close = (actual, expected, tol = 3, label = '') => {
+    for (let i = 0; i < 4; i++) assert.ok(Math.abs(actual[i] - expected[i]) <= tol, `${label}[${i}]: ${actual} vs ${expected}`);
+  };
+  close(got.basic.translucentCenter, [255, 0, 0, 128], 4, 'translucentCenter');
+  assert.ok(got.basic.translucentShadowBelow[2] > 200 && got.basic.translucentShadowBelow[3] > 100, `shadowBelow=${got.basic.translucentShadowBelow}`);
+  close(got.basic.translucentFarAbove, [0, 0, 0, 0], 1, 'translucentFarAbove');
+  close(got.basic.ringCenter, [0, 0, 0, 0], 1, 'ringCenter');
+  close(got.basic.ringEdge, [0, 255, 0, 255], 2, 'ringEdge');
+  close(got.basic.ringFar, [0, 0, 0, 0], 1, 'ringFar');
+  close(got.basic.multiInner, [255, 0, 0, 255], 2, 'multiInner');
+  close(got.basic.multiOuter, [0, 0, 255, 255], 2, 'multiOuter');
+  assert.ok(got.renderScaled.k >= 2);
+  assert.ok(got.renderScaled.diff <= 4, `renderScale diff=${got.renderScaled.diff}`);
+  assert.ok(got.renderScaled.vsUnscaled >= 20, `renderScale vsUnscaled=${got.renderScaled.vsUnscaled}`);
+  assert.ok(got.transformScaled.diff <= 4, `transformScale diff=${got.transformScaled.diff}`);
+  assert.ok(got.transformScaled.vsUnscaled >= 20, `transformScale vsUnscaled=${got.transformScaled.vsUnscaled}`);
+});
+
+test('a shader effect preserves inset box shadows inside borders and .nsh-inset overlays', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    runtimeSheet('inset-rules', '.nsh-border,.nsh-inset{position:absolute;inset:0;pointer-events:none}.nsh-border{box-shadow:none!important}.nsh-inset{border-color:transparent!important}');
+    const host = add(root, [0, 0, 280, 100]);
+
+    // 1. Direct CSS border + inset ring.
+    add(host, [10, 10, 70, 70], 'background:rgb(255,255,255);border:6px solid rgb(0,0,255);box-shadow:inset 0px 0px 0px 6px rgb(255,0,0)');
+
+    // 2. NSH overlay structure: .nsh-inset with transparent border-color under children + .nsh-border on top.
+    const card = add(host, [100, 10, 70, 70], 'background:rgb(255,255,255)');
+    const insetEl = add(card, [0, 0, 70, 70], 'border:6px solid rgb(0,0,255);box-shadow:inset 0px 0px 0px 6px rgb(255,0,0)');
+    insetEl.className = 'nsh-inset';
+    card._inset = insetEl;
+    add(card, [8, 8, 12, 12], 'background:rgb(0,255,0)');
+    const borderEl = add(card, [0, 0, 70, 70], 'border:6px solid rgb(0,0,255);box-shadow:inset 0px 0px 0px 6px rgb(255,0,0)');
+    borderEl.className = 'nsh-border';
+    card._border = borderEl;
+
+    // 3. Blurred inset shadow shifted down on white box (must darken top edge, leave outside transparent).
+    add(host, [190, 10, 70, 70], 'background:rgb(255,255,255);box-shadow:inset 0px 8px 10px 0px rgba(0,0,0,0.85)');
+
+    mount(host, 1, 0);
+    await frames(4);
+    const out = host._shaderCanvas;
+    const rgba = (x, y) => pixel(out, x, y).split(',').map(Number);
+    return {
+      directBorder: rgba(13, 45),
+      directInset: rgba(19, 45),
+      directCenter: rgba(45, 45),
+      overlayBorder: rgba(103, 45),
+      overlayInset: rgba(109, 45),
+      overlayChild: rgba(114, 24),
+      overlayCenter: rgba(135, 45),
+      blurTop: rgba(225, 14),
+      blurBottom: rgba(225, 76),
+      blurOutside: rgba(186, 45),
+    };
+  `);
+  const close = (actual, expected, tol = 2, label = '') => {
+    for (let i = 0; i < 4; i++) assert.ok(Math.abs(actual[i] - expected[i]) <= tol, `${label}[${i}]: ${actual} vs ${expected}`);
+  };
+  close(got.directBorder, [0, 0, 255, 255], 2, 'directBorder');
+  close(got.directInset, [255, 0, 0, 255], 2, 'directInset');
+  close(got.directCenter, [255, 255, 255, 255], 2, 'directCenter');
+  close(got.overlayBorder, [0, 0, 255, 255], 2, 'overlayBorder');
+  close(got.overlayInset, [255, 0, 0, 255], 2, 'overlayInset');
+  close(got.overlayChild, [0, 255, 0, 255], 2, 'overlayChild');
+  close(got.overlayCenter, [255, 255, 255, 255], 2, 'overlayCenter');
+  assert.ok(got.blurTop[0] < 160 && got.blurTop[3] === 255, `blurTop=${got.blurTop}`);
+  assert.ok(got.blurBottom[0] > 240 && got.blurBottom[3] === 255, `blurBottom=${got.blurBottom}`);
+  close(got.blurOutside, [0, 0, 0, 0], 1, 'blurOutside');
+});
+
+test('a shader effect preserves clip-path inset() with round and calc(), and polygon() with nonzero and evenodd', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const host = add(root, [0, 0, 320, 220]);
+
+    // 1. inset() with round corners clips background, outer shadow, and overflowing children.
+    const clipped = add(host, [0, 0, 100, 80], 'background:rgb(255,0,0);box-shadow:0px 0px 0px 8px rgb(0,0,255);clip-path:inset(10px 20px 10px 20px round 14px)');
+    add(clipped, [70, 30, 50, 20], 'background:rgb(0,255,0)');
+
+    // 2. inset() with calc() percentages + px (top/bottom 15px, left/right 10px on 100x100).
+    add(host, [110, 0, 100, 100], 'background:rgb(0,0,255);clip-path:inset(calc(10% + 5px) 10% calc(10% + 5px) 10%)');
+
+    // 3. polygon() triangle (default nonzero).
+    add(host, [0, 110, 100, 100], 'background:rgb(0,200,0);clip-path:polygon(50% 0%, 100% 100%, 0% 100%)');
+
+    // 4. polygon(evenodd, ...) hollow square.
+    add(host, [120, 110, 100, 100], 'background:rgb(255,0,0);clip-path:polygon(evenodd, 0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%, 25% 25%, 25% 75%, 75% 75%, 75% 25%, 25% 25%)');
+
+    mount(host, 1, 0);
+    await frames(4);
+    const out = host._shaderCanvas;
+    const rgba = (x, y) => pixel(out, x, y).split(',').map(Number);
+    return {
+      insetOutsideLeft: rgba(10, 40),
+      insetCornerCut: rgba(21, 11),
+      insetCenter: rgba(50, 40),
+      insetChildClipped: rgba(90, 40),
+      calcOutsideTop: rgba(160, 10),
+      calcInsideTop: rgba(160, 20),
+      calcOutsideLeft: rgba(115, 50),
+      calcInsideLeft: rgba(125, 50),
+      triOutside: rgba(10, 120),
+      triInside: rgba(50, 190),
+      eoRing: rgba(130, 160),
+      eoHole: rgba(170, 160),
+    };
+  `);
+  const close = (actual, expected, tol = 2, label = '') => {
+    for (let i = 0; i < 4; i++) assert.ok(Math.abs(actual[i] - expected[i]) <= tol, `${label}[${i}]: ${actual} vs ${expected}`);
+  };
+  close(got.insetOutsideLeft, [0, 0, 0, 0], 1, 'insetOutsideLeft');
+  close(got.insetCornerCut, [0, 0, 0, 0], 1, 'insetCornerCut');
+  close(got.insetCenter, [255, 0, 0, 255], 2, 'insetCenter');
+  close(got.insetChildClipped, [0, 0, 0, 0], 1, 'insetChildClipped');
+  close(got.calcOutsideTop, [0, 0, 0, 0], 1, 'calcOutsideTop');
+  close(got.calcInsideTop, [0, 0, 255, 255], 2, 'calcInsideTop');
+  close(got.calcOutsideLeft, [0, 0, 0, 0], 1, 'calcOutsideLeft');
+  close(got.calcInsideLeft, [0, 0, 255, 255], 2, 'calcInsideLeft');
+  close(got.triOutside, [0, 0, 0, 0], 1, 'triOutside');
+  close(got.triInside, [0, 200, 0, 255], 2, 'triInside');
+  close(got.eoRing, [255, 0, 0, 255], 2, 'eoRing');
+  close(got.eoHole, [0, 0, 0, 0], 1, 'eoHole');
+});
+
+test('filtered ancestors expand bounds for outer box shadows and keep unstyled views overhead-free', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const host = add(root, [0, 0, 200, 120]);
+    const filtered = add(host, [20, 20, 40, 40], 'overflow:visible;filter:brightness(0.5)');
+    add(filtered, [0, 0, 40, 40], 'background:rgb(255,0,0);box-shadow:30px 0px 0px 4px rgb(0,0,255)');
+    const plain = add(host, [20, 80, 30, 20], 'background:rgb(0,200,0)');
+    mount(host, 1, 0);
+    await frames(4);
+    const out = host._shaderCanvas;
+    const rgba = (x, y) => pixel(out, x, y).split(',').map(Number);
+    const plainStyle = player.paintStyle(plain, Infinity);
+    return {
+      filteredBox: rgba(40, 40),
+      filteredShadowFarRight: rgba(80, 40),
+      plainNulls: [plainStyle.shadows, plainStyle.clipPath, plainStyle.borderWidths],
+    };
+  `);
+  const close = (actual, expected, tol = 3, label = '') => {
+    for (let i = 0; i < 4; i++) assert.ok(Math.abs(actual[i] - expected[i]) <= tol, `${label}[${i}]: ${actual} vs ${expected}`);
+  };
+  close(got.filteredBox, [128, 0, 0, 255], 3, 'filteredBox');
+  close(got.filteredShadowFarRight, [0, 0, 128, 255], 3, 'filteredShadowFarRight');
+  assert.deepEqual(got.plainNulls, [null, null, null]);
+});
