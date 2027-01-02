@@ -37,9 +37,8 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{InputPartStyle, Style, TextPartStyle, input, os},
+    element::{InputPartStyle, Style, TextPartStyle, input},
     keymap::When,
-    platform::Os,
     prelude::*,
 };
 
@@ -463,6 +462,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 pending.replace(None);
                 opening.replace(Opening::Press);
                 replaced.replace(None);
+                composing.replace(false);
                 focus_opened.replace(false);
                 by_app.replace(false);
                 if focused.get_untracked() {
@@ -623,6 +623,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 KeyOptions {
                     when: When::Always,
                     repeat: false,
+                    for_focus: true,
                     ..Default::default()
                 },
                 move |_| change(false, OpenChangeReason::Select),
@@ -646,6 +647,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                     KeyOptions {
                         when: When::Always,
                         repeat: false,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| {
@@ -849,6 +851,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         })
         .on_blur(move || {
             focused.set(false);
+            composing.replace(false);
             focus_opened.replace(false);
         })
         // A press on the input opens and closes the list in every idiom,
@@ -869,10 +872,10 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             opening.replace(Opening::Press);
             press_change(!shown_untracked(), OpenChangeReason::TriggerPress);
         })
-        // A composition's carets are its text's, which these platforms
-        // report only once it is committed.
+        // A composition's carets are the preedit's, not edits to the chosen
+        // title; ignore them until composition ends on every platform.
         .on_composition_change(move |c: &nsh_core::element::Composition| {
-            composing.replace(c.composing && matches!(os(), Os::MacOs | Os::Windows));
+            composing.replace(c.composing);
         })
         // Past the title, it is where an edit left the caret, which some
         // platforms report before the edit's text.

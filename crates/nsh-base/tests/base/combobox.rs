@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{ComboboxEvent, OpenChangeReason, SelectEntry, SelectItem, combobox};
+use nsh_base::{ComboboxEvent, OpenChangeReason, SelectEntry, SelectItem, combobox, dialog};
 use nsh_core::{
     AccessibilityRole, Command, EventKind, EventPayload, MountItem, NodeId, PayloadValue, Size,
     ViewProps,
@@ -1093,10 +1093,63 @@ fn its_help_line_is_read_on_the_input() {
 
 #[test]
 fn a_text_composed_over_the_selected_title_is_the_whole_query() {
-    // macOS and Windows report a composition's carets as it goes and its
-    // text once it is committed.
+    // Every platform ignores a composition's preedit carets until it ends.
+    for (os, idiom) in [
+        (Os::MacOs, Idiom::Desktop),
+        (Os::Windows, Idiom::Desktop),
+        (Os::Linux, Idiom::Desktop),
+        (Os::Web, Idiom::Desktop),
+        (Os::Android, Idiom::Phone),
+    ] {
+        let mut app = start_on(
+            os,
+            idiom,
+            HarnessProps {
+                value: vec!["rust".into()],
+                ..props()
+            },
+        );
+        let input = app.screen().id("role:combobox").unwrap();
+        let caret = |start: u32, end: u32| {
+            let at = |n: u32| PayloadValue::Number(n.into());
+            (
+                EventKind::SelectionChange,
+                EventPayload::Map(vec![("start", at(start)), ("end", at(end))]),
+            )
+        };
+        let compose = |text: &str| {
+            (
+                EventKind::CompositionChange,
+                EventPayload::Map(vec![
+                    ("composing", PayloadValue::Bool(!text.is_empty())),
+                    ("text", PayloadValue::Str(text.into())),
+                ]),
+            )
+        };
+        let change = EventPayload::Text {
+            text: "Rusty".into(),
+            count: 1,
+        };
+        for (kind, payload) in [
+            caret(0, 4),
+            compose("r"),
+            caret(1, 1),
+            compose("rust"),
+            caret(4, 4),
+            (EventKind::ChangeText, change),
+            compose(""),
+            caret(5, 5),
+        ] {
+            app.engine().control().dispatch_event(input, kind, payload);
+        }
+        app.log_ends("query:Rusty");
+    }
+}
+
+#[test]
+fn blurring_mid_composition_resets_composing_for_caret_at_title_end() {
     let mut app = start_on(
-        Os::MacOs,
+        Os::Web,
         Idiom::Desktop,
         HarnessProps {
             value: vec!["rust".into()],
@@ -1124,19 +1177,22 @@ fn a_text_composed_over_the_selected_title_is_the_whole_query() {
         text: "Rusty".into(),
         count: 1,
     };
+    // Blur arrives mid-composition without `compositionend` (e.g. tab switch):
+    // `composing` resets so placing the caret at the end of the chosen title
+    // later clears `selected_in` and typing replaces the title as usual.
     for (kind, payload) in [
+        (EventKind::Focus, EventPayload::None),
         caret(0, 4),
         compose("r"),
         caret(1, 1),
-        compose("rust"),
+        (EventKind::Blur, EventPayload::None),
+        (EventKind::Focus, EventPayload::None),
         caret(4, 4),
         (EventKind::ChangeText, change),
-        compose(""),
-        caret(5, 5),
     ] {
         app.engine().control().dispatch_event(input, kind, payload);
     }
-    app.log_ends("query:Rusty");
+    app.log_ends("query:y");
 }
 
 /// The query after an edit of the input, which shows the chosen title
@@ -2386,4 +2442,138 @@ fn typing_filters_by_item_keywords() {
     app.key("enter");
     app.log_ends("change:ruby");
     assert_eq!(app.screen().count("role:listbox").unwrap(), 1);
+}
+
+#[component]
+fn CoveringDialogHarness() -> impl IntoElement {
+    let dialog_open = signal(false);
+    let combo = component_ref::<nsh_base::Combobox>();
+    let log = signal(Vec::<String>::new());
+    let push = move |s: String| log.update(|l| l.push(s));
+    let join = |v: &[SharedString]| {
+        if v.is_empty() {
+            "none".to_owned()
+        } else {
+            v.join(",")
+        }
+    };
+    on_key("f5", move |_| dialog_open.update(|o| *o = !*o));
+    on_key("f6", move |_| {
+        if let Some(api) = combo.api::<nsh_base::ComboboxApi>() {
+            api.focus();
+        }
+    });
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            combobox()
+                .items(tags())
+                .multiple(true)
+                .default_value(vec!["rust".into()])
+                .accessibility_label("Tags")
+                .trigger_button(text("Pick"))
+                .on_confirm(move |v: &Vec<SharedString>| push(format!("confirm:{}", join(v))))
+                .on_open_change(move |e: &ComboboxEvent| {
+                    if let ComboboxEvent::OpenChange(next, reason) = e {
+                        push(format!("openChange:{next}:{reason:?}"));
+                    }
+                })
+                .w(px(200.0))
+                .component_ref(&combo),
+        )
+        .child(when(dialog_open, move || {
+            dialog()
+                .label("Covering")
+                .child(view().child(text("Covering dialog")))
+        }))
+        .child(text(move || format!("Log: {}", log.get().join(" "))))
+}
+
+#[test]
+fn a_covering_dialog_blocks_combobox_focus_keys() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<CoveringDialogHarness>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:Pick").unwrap();
+    let input = app.screen().id("role:combobox[Tags]").unwrap();
+    let log = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("Log: ").map(str::to_owned))
+            .unwrap_or_default()
+    };
+    let log_ends = |app: &mut Headless, end: &str| {
+        let end = end.to_owned();
+        app.wait_until(
+            &format!("the log ending with `{end}`"),
+            Duration::from_secs(5),
+            |s| {
+                s.texts()
+                    .iter()
+                    .any(|t| t.starts_with("Log: ") && t.ends_with(end.as_str()))
+            },
+        )
+        .unwrap();
+    };
+
+    // A modal dialog over a focused closed combobox blocks Down and Up from
+    // opening it.
+    app.press_key("f5").unwrap();
+    app.wait_for("text:Covering dialog").unwrap();
+    app.clear_commands();
+    app.press_key("f6").unwrap();
+    app.settle();
+    assert!(focused(&app, input));
+    app.press_key("down").unwrap();
+    app.press_key("up").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.screen().count("role:listbox"), Ok(0));
+    assert_eq!(log(&app), "");
+
+    // Closing the covering dialog lets Down open the focused combobox again.
+    app.press_key("f5").unwrap();
+    app.wait_for_gone("text:Covering dialog", Duration::from_secs(5))
+        .unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    log_ends(&mut app, "openChange:true:TriggerPress");
+
+    // A modal dialog over an open combobox blocks Mod+Return and Tab /
+    // Shift+Tab from confirming or closing the covered combobox.
+    app.press_key("f5").unwrap();
+    app.wait_for("text:Covering dialog").unwrap();
+    app.clear_commands();
+    app.press_key("f6").unwrap();
+    app.settle();
+    assert!(focused(&app, input));
+    app.press_key("mod+enter").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.screen().count("role:listbox"), Ok(1));
+    assert_eq!(log(&app), "openChange:true:TriggerPress");
+
+    // Once the covering dialog closes, Mod+Return confirms and closes it, and
+    // Tab closes a re-opened combobox normally.
+    app.press_key("f5").unwrap();
+    app.wait_for_gone("text:Covering dialog", Duration::from_secs(5))
+        .unwrap();
+    app.press_key("mod+enter").unwrap();
+    app.wait_for_gone("role:listbox", Duration::from_secs(5))
+        .unwrap();
+    log_ends(&mut app, "openChange:false:Select confirm:rust");
+
+    app.press_key("down").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for_gone("role:listbox", Duration::from_secs(5))
+        .unwrap();
+    log_ends(&mut app, "openChange:false:Focus confirm:rust");
 }

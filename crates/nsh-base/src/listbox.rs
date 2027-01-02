@@ -1165,6 +1165,7 @@ pub(crate) fn bind_tab_out(open: impl Fn() -> bool + 'static, close: Rc<dyn Fn()
                     when: When::Always,
                     repeat: false,
                     pass_through: true,
+                    for_focus: true,
                     ..Default::default()
                 },
                 move |_| close(),
