@@ -387,23 +387,18 @@ impl Headless {
         else {
             return Err(format!("no view at `{selector}` listens to `onFileDrop`"));
         };
-        // Let go at the middle of what the selector names, as Linux
-        // reports where.
-        let at = self
-            .screen
-            .match_inside(&parsed, target)
-            .and_then(|inner| self.screen.bounds_in_root(inner))
-            .or_else(|| self.screen.bounds_in_root(target));
+        // Drop where the named view is drawn, even when an ancestor listens.
+        let at = self.screen.drawn_center(target);
         let (uris, links) = nsh_core::platform::split_dropped_urls(uris)?;
         let payload = match at {
             _ if !links.is_empty() => EventPayload::FileContents(Box::new(
-                nsh_core::FileContents::new(Vec::new(), Vec::new(), at.map(|b| b.center()))
+                nsh_core::FileContents::new(Vec::new(), Vec::new(), at)
                     .with_uris(uris)
                     .with_links(links),
             )),
-            Some(b) => EventPayload::FileDropAt {
+            Some(page_position) => EventPayload::FileDropAt {
                 uris,
-                page_position: b.center(),
+                page_position,
                 modifiers: Default::default(),
             },
             None => EventPayload::FileDrop(uris),

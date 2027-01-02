@@ -6493,6 +6493,45 @@ mod tests {
         assert_eq!(y(&app), app.screen().scroll_range(rows).1);
     }
 
+    #[component]
+    fn FileDropPad() -> impl IntoElement {
+        let drops = signal(Vec::<String>::new());
+        view()
+            .child(
+                view()
+                    .translate_x(px(80.0))
+                    .on_file_drop(move |e: &FileDropEvent| {
+                        let at = e.page_position.unwrap();
+                        drops.update(|log| {
+                            log.push(format!(
+                                "files={} links={} at {},{}",
+                                e.uris.len(),
+                                e.links.len(),
+                                at.x.0,
+                                at.y.0
+                            ))
+                        });
+                    })
+                    .child(view().test_id("pad").size(px(40.0)).translate_y(px(10.0))),
+            )
+            .child(text(move || drops.get().join(" / ")))
+    }
+
+    #[test]
+    fn files_and_links_drop_at_the_drawn_center_of_the_named_view() {
+        let mut app = start_linux(crate::windowed_root::<FileDropPad>());
+        app.first_render().unwrap();
+        let file = "file:///tmp/notes.pdf";
+        app.drop_files("id:pad", vec![file.into()]).unwrap();
+        app.drop_files("id:pad", vec![file.into(), "https://example.org/".into()])
+            .unwrap();
+        // The parent hears both drops at the child's center, moved by both views.
+        assert_eq!(
+            app.screen().texts(),
+            ["files=1 links=0 at 100,30 / files=1 links=1 at 100,30"]
+        );
+    }
+
     /// A card that pans, a button, a pad listening to touches and a list
     /// that refreshes when pulled, saying what they heard.
     #[component]
