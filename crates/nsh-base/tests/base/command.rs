@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{CommandApi, CommandEntry, CommandItem, button, command};
+use nsh_base::{CommandApi, CommandEntry, CommandItem, button, command, dialog};
 use nsh_core::{Checked, Color, MountItem, NodeId, Size, element::Root, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -1014,4 +1014,84 @@ fn without_a_search_field_the_view_with_the_focus_is_the_named_list_box() {
         let state = screen.accessibility_state("role:listbox").unwrap();
         assert!(state.busy);
     }
+}
+
+#[component]
+fn CommandUnderDialog() -> impl IntoElement {
+    let dialog_open = signal(false);
+    let log = signal(Vec::<String>::new());
+    let push = move |s: String| log.update(|l| l.push(s));
+    let r = component_ref::<nsh_base::Command>();
+    on_key("f8", move |_| {
+        if let Some(api) = r.api::<CommandApi>() {
+            api.focus();
+        }
+    });
+    on_key("f9", move |_| dialog_open.set(true));
+    view()
+        .child(
+            command()
+                .items(commands())
+                .placeholder("Type a command")
+                .accessibility_label("Commands")
+                .on_query_change(move |q: &SharedString| push(format!("query={q}")))
+                .on_cancel(move || push("command-cancel".into()))
+                .component_ref(&r)
+                .w(px(300.0))
+                .h(px(400.0)),
+        )
+        .child(text(move || format!("log:{}", log.get().join(" "))))
+        .child(when(dialog_open, move || {
+            dialog()
+                .label("Confirm")
+                .on_cancel(move || {
+                    push("dialog-cancel".into());
+                    dialog_open.set(false);
+                })
+                .child(text("Dialog body"))
+        }))
+}
+
+#[test]
+fn escape_in_a_dialog_over_command_closes_the_dialog_without_clearing_or_cancelling_command() {
+    let mut app = launch(nsh_testing::windowed_root::<CommandUnderDialog>());
+    app.wait_for("role:option").unwrap();
+    type_in(&mut app, "cal");
+    log_ends(&mut app, "query=cal");
+    app.wait_for_gone("role:option[New File]", Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(options(&app), 2);
+
+    // Open a modal dialog over the command and keep the command's search input
+    // focused underneath so its `for_focus` Escape binding stays registered.
+    key(&mut app, "f9");
+    see(&mut app, "Dialog body");
+    key(&mut app, "f8");
+
+    // Escape closes the dialog and must not clear Command's query or emit its onCancel.
+    key(&mut app, "escape");
+    app.wait_for_gone("text:Dialog body", Duration::from_secs(5))
+        .unwrap();
+    log_ends(&mut app, "query=cal dialog-cancel");
+    assert_eq!(options(&app), 2);
+    assert!(!log(&app).contains("command-cancel"));
+
+    // Once the dialog is gone, Escape clears the query.
+    key(&mut app, "escape");
+    log_ends(&mut app, "dialog-cancel query=");
+    app.wait_for("role:option[New File]").unwrap();
+    assert_eq!(options(&app), 7);
+
+    // With an empty query as well, Escape in an open dialog does not cancel Command.
+    key(&mut app, "f9");
+    see(&mut app, "Dialog body");
+    key(&mut app, "f8");
+    key(&mut app, "escape");
+    app.wait_for_gone("text:Dialog body", Duration::from_secs(5))
+        .unwrap();
+    log_ends(&mut app, "query= dialog-cancel");
+    assert!(!log(&app).contains("command-cancel"));
+
+    key(&mut app, "escape");
+    log_ends(&mut app, "dialog-cancel command-cancel");
 }

@@ -947,7 +947,7 @@ pub(crate) type OnPosition = Rc<dyn Fn(&OverlayPosition)>;
 /// `presentation`: by default on every touch screen (phones and tablets
 /// alike, unlike a menu, which a tablet in a regular width shows as a
 /// popup), a popup at its trigger on the desktops.
-fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
+pub(crate) fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
     match presentation {
         MenuPresentation::Auto => !is_desktop(),
         MenuPresentation::Popover => false,

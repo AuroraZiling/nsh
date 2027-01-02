@@ -23,7 +23,7 @@ use std::{
 use chrono::NaiveDate;
 use nsh_base::{
     CalendarEntry, CalendarItemKind, DatePickerEvent, DateRangePreset, DateTime, OpenChangeReason,
-    PickedDate, TimeFieldSegmentEntry, TimePrecision, date_picker,
+    PickedDate, TimeFieldSegmentEntry, TimePrecision, date_picker, dialog, input,
 };
 use nsh_core::{
     AccessibilityRole, Command, MountItem, NodeId, Size, ViewKind, ViewProps,
@@ -1772,4 +1772,198 @@ fn a_popup_wider_than_its_trigger_gives_every_column_the_widest_days_width() {
         &crate::calendar::days_of(d(2026, 10, 1)),
         by_id[&popup].bounds,
     );
+}
+
+#[component]
+fn ControlledCloseWithExternalInput() -> impl IntoElement {
+    let open = signal(true);
+    let note = signal(String::new());
+    let note_focused = signal(false);
+    let note_ref = element_ref();
+    on_key("f7", move |_| open.set(true));
+    on_key("f8", move |_| note_ref.focus());
+    on_key("f9", move |_| open.set(false));
+    view()
+        .pt(px(40.0))
+        .pl(px(20.0))
+        .gap(px(12.0))
+        .child(
+            date_picker()
+                .accessibility_label("Due")
+                .open(move || Some(open.get()))
+                .on_open_change(move |e: &DatePickerEvent| {
+                    if let DatePickerEvent::OpenChange(next, _) = e {
+                        open.set(*next);
+                    }
+                })
+                .render_item(|e: &CalendarEntry| {
+                    text(match e.kind {
+                        CalendarItemKind::Day => format!("{}-{}", e.month, e.value),
+                        CalendarItemKind::Previous => "prev".into(),
+                        CalendarItemKind::Next => "next".into(),
+                        _ => e.value.to_string(),
+                    })
+                })
+                .trigger(
+                    view()
+                        .test_id("trigger")
+                        .w(px(160.0))
+                        .h(px(30.0))
+                        .child(text("Pick")),
+                ),
+        )
+        .child(
+            input()
+                .test_id("external-note")
+                .element_ref(&note_ref)
+                .value(move || note.get())
+                .on_change(move |v: &str| note.set(v.to_owned()))
+                .on_focus(move || note_focused.set(true))
+                .on_blur(move || note_focused.set(false))
+                .w(px(200.0))
+                .h(px(32.0)),
+        )
+        .child(text(move || format!("note_focused:{}", note_focused.get())))
+        .child(text(move || format!("note:{}", note.get())))
+}
+
+#[test]
+fn programmatic_close_keeps_focus_on_external_input() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ControlledCloseWithExternalInput>())
+    };
+    config.environment.os = Os::MacOs;
+    config.clock = Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_188_800));
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:prev").unwrap();
+    let trigger = app.screen().id("role:combobox").unwrap();
+
+    // Move focus to the external input while the controlled picker stays open.
+    app.press_key("f8").unwrap();
+    app.wait_for("text:note_focused:true").unwrap();
+    app.press_char("a").unwrap();
+    app.wait_for("text:note:a").unwrap();
+    assert!(app.shows("prev"));
+
+    // Closing the controlled picker programmatically while focus is elsewhere
+    // must not steal focus back to its trigger.
+    app.press_key("f9").unwrap();
+    app.wait_for_gone("text:prev", Duration::from_secs(5))
+        .unwrap();
+    app.settle();
+    assert!(app.shows("note_focused:true"));
+    assert!(
+        !app.screen()
+            .commands()
+            .iter()
+            .any(|(id, c)| *id == trigger && *c == Command::Focus)
+    );
+    app.press_char("b").unwrap();
+    app.wait_for("text:note:ab").unwrap();
+
+    // Reopen the controlled picker so focus enters the calendar popup (not the
+    // trigger); closing programmatically then returns focus to the trigger.
+    app.press_key("f7").unwrap();
+    app.wait_for("text:prev").unwrap();
+    app.wait_for("text:note_focused:false").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for_gone("text:prev", Duration::from_secs(5))
+        .unwrap();
+    app.settle();
+    assert!(app.shows("note_focused:false"));
+    assert!(
+        app.screen()
+            .commands()
+            .iter()
+            .any(|(id, c)| *id == trigger && *c == Command::Focus)
+    );
+    // Return on the focused trigger reopens the picker.
+    app.press_key("enter").unwrap();
+    app.wait_for("text:prev").unwrap();
+}
+
+#[component]
+fn DatePickerUnderDialog() -> impl IntoElement {
+    let dialog_open = signal(false);
+    let log = signal(Vec::<String>::new());
+    let push = move |s: String| log.update(|l| l.push(s));
+    on_key("f9", move |_| dialog_open.set(true));
+    view()
+        .pt(px(40.0))
+        .pl(px(20.0))
+        .child(
+            date_picker()
+                .accessibility_label("Due")
+                .default_value(DateTime::Single(Some(
+                    d(2026, 10, 14).and_hms_opt(0, 0, 0).unwrap(),
+                )))
+                .cleanable(true)
+                .clear_button(text("Clear"))
+                .on_change(move |v: &PickedDate| push(format!("change:{}", show(v))))
+                .trigger(
+                    view()
+                        .test_id("trigger")
+                        .w(px(160.0))
+                        .h(px(30.0))
+                        .child(text("Pick")),
+                ),
+        )
+        .child(text(move || format!("Log: {}", log.get().join(" "))))
+        .child(when(dialog_open, move || {
+            dialog()
+                .label("Confirm")
+                .on_cancel(move || {
+                    push("dialog-cancel".into());
+                    dialog_open.set(false);
+                })
+                .child(text("Dialog body"))
+        }))
+}
+
+#[test]
+fn modal_dialog_over_focused_cleanable_date_picker_blocks_delete_and_backspace() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DatePickerUnderDialog>())
+    };
+    config.environment.os = Os::MacOs;
+    config.clock = Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_188_800));
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:Clear").unwrap();
+
+    let log_of = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("Log: ").map(str::to_owned))
+            .unwrap_or_default()
+    };
+
+    // Focus the cleanable trigger, then cover it with a modal dialog.
+    app.press_key("tab").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Dialog body").unwrap();
+
+    // Backspace and Delete while covered must not clear the picker underneath.
+    app.press_key("backspace").unwrap();
+    app.press_key("delete").unwrap();
+    app.settle();
+    assert!(app.shows("Clear"));
+    assert!(app.shows("Dialog body"));
+    assert_eq!(log_of(&app), "");
+
+    // Closing the dialog restores the trigger's own Backspace clear key.
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("text:Dialog body", Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(log_of(&app), "dialog-cancel");
+
+    app.press_key("backspace").unwrap();
+    app.wait_for_gone("text:Clear", Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(log_of(&app), "dialog-cancel change:-");
 }

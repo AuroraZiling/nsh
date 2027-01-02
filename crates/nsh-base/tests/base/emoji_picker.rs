@@ -18,7 +18,7 @@ use std::{
 
 use nsh_base::{
     EmojiAnnotation, EmojiEntry, EmojiGroupId, EmojiGroupLabels, EmojiPickerApi, EmojiPickerEvent,
-    EmojiSkinTone, emoji_picker,
+    EmojiSkinTone, dialog, emoji_picker,
 };
 use nsh_core::{MountItem, Size, element::Root, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
@@ -404,4 +404,87 @@ fn a_key_press_changes_the_cell_left_and_the_cell_reached_only() {
     assert_eq!((cost.made, cost.deleted), (0, 0), "{cost:?}");
     // The two cells' projected focus, and the harness's text.
     assert!(cost.items <= 4, "{cost:?}");
+}
+
+#[component]
+fn EmojiPickerUnderDialog() -> impl IntoElement {
+    let dialog_open = signal(false);
+    let log = signal(Vec::<String>::new());
+    let push = move |s: String| log.update(|l| l.push(s));
+    let r = component_ref::<nsh_base::EmojiPicker>();
+    on_key("f8", move |_| {
+        if let Some(api) = r.api::<EmojiPickerApi>() {
+            api.focus();
+        }
+    });
+    on_key("f9", move |_| dialog_open.set(true));
+    let mut labels = EmojiGroupLabels::default();
+    labels.smileys_emotion = Some("Smileys".into());
+    labels.people_body = Some("People".into());
+    view()
+        .child(
+            emoji_picker()
+                .groups(vec![EmojiGroupId::SmileysEmotion, EmojiGroupId::PeopleBody])
+                .group_labels(labels)
+                .placeholder("Search emoji")
+                .accessibility_label("Emoji")
+                .item_class("size-9")
+                .on_query_change(move |q: &SharedString| push(format!("query={q}")))
+                .on_cancel(move || push("picker-cancel".into()))
+                .component_ref(&r)
+                .w(px(320.0))
+                .h(px(400.0)),
+        )
+        .child(text(move || format!("log:{}", log.get().join(" "))))
+        .child(when(dialog_open, move || {
+            dialog()
+                .label("Confirm")
+                .on_cancel(move || {
+                    push("dialog-cancel".into());
+                    dialog_open.set(false);
+                })
+                .child(text("Dialog body"))
+        }))
+}
+
+#[test]
+fn escape_in_a_dialog_over_emoji_picker_closes_the_dialog_without_clearing_or_cancelling_picker() {
+    let mut app = launch(nsh_testing::windowed_root::<EmojiPickerUnderDialog>());
+    app.wait_for("role:option").unwrap();
+    type_in(&mut app, "cat");
+    log_ends(&mut app, "query=cat");
+    app.wait_for_gone("role:option[grinning face]", Duration::from_secs(5))
+        .unwrap();
+
+    // Open a modal dialog over the picker and keep its search input focused
+    // underneath so its `for_focus` Escape binding stays registered.
+    key(&mut app, "f9");
+    see(&mut app, "Dialog body");
+    key(&mut app, "f8");
+
+    // Escape closes the dialog and must not clear the picker's query or emit its onCancel.
+    key(&mut app, "escape");
+    app.wait_for_gone("text:Dialog body", Duration::from_secs(5))
+        .unwrap();
+    log_ends(&mut app, "query=cat dialog-cancel");
+    assert!(!app.shows("Search emoji"));
+    assert!(!log(&app).contains("picker-cancel"));
+
+    // Once the dialog is gone, Escape clears the query.
+    key(&mut app, "escape");
+    log_ends(&mut app, "dialog-cancel query=");
+    app.wait_for("role:option[grinning face]").unwrap();
+
+    // With an empty query as well, Escape in an open dialog does not cancel EmojiPicker.
+    key(&mut app, "f9");
+    see(&mut app, "Dialog body");
+    key(&mut app, "f8");
+    key(&mut app, "escape");
+    app.wait_for_gone("text:Dialog body", Duration::from_secs(5))
+        .unwrap();
+    log_ends(&mut app, "query= dialog-cancel");
+    assert!(!log(&app).contains("picker-cancel"));
+
+    key(&mut app, "escape");
+    log_ends(&mut app, "dialog-cancel picker-cancel");
 }

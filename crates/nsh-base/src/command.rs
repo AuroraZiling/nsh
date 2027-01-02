@@ -1014,6 +1014,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
             KeyOptions {
                 when: When::Always,
                 repeat: false,
+                for_focus: true,
                 ..Default::default()
             },
             move |_| {

@@ -2366,6 +2366,7 @@ fn surface(
                     KeyOptions {
                         when: When::Always,
                         repeat: false,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| {

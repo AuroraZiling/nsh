@@ -3719,3 +3719,105 @@ fn a_disabled_sections_items_cannot_be_chosen_from_a_desktops_menu_button() {
         [("Sync now".into(), true), ("About".into(), false)]
     );
 }
+
+#[component]
+fn MenuUnderDialog() -> impl IntoElement {
+    let dialog_open = signal(false);
+    let dialog_focus = signal("none");
+    let under_focused = signal(false);
+    let log = signal(Vec::<String>::new());
+    let push = move |s: String| log.update(|l| l.push(s));
+    let under_ref = element_ref();
+    on_key("f8", move |_| under_ref.focus());
+    on_key("f9", move |_| dialog_open.set(true));
+    view()
+        .pt(px(40.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .on_open_change(move |e: &MenuEvent| {
+                    if let MenuEvent::OpenChange(next, reason) = e {
+                        push(format!("menu:{next}:{reason:?}"));
+                    }
+                })
+                .trigger(
+                    view()
+                        .test_id("file")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("File")),
+                )
+                .child(menu_item().child(text("Open")))
+                .child(menu_item().child(text("Save"))),
+        )
+        .child(
+            view()
+                .test_id("under")
+                .element_ref(&under_ref)
+                .focusable(true)
+                .w(px(40.0))
+                .h(px(20.0))
+                .on_focus(move || under_focused.set(true))
+                .on_blur(move || under_focused.set(false)),
+        )
+        .child(text(move || format!("under_focus:{}", under_focused.get())))
+        .child(text(move || format!("dialog_focus:{}", dialog_focus.get())))
+        .child(text(move || format!("log:{}", log.get().join(" "))))
+        .child(when(dialog_open, move || {
+            dialog()
+                .label("Confirm")
+                .on_cancel(move || {
+                    push("dialog-cancel".into());
+                    dialog_open.set(false);
+                })
+                .child(
+                    view().child(text("Dialog body")).child(
+                        view()
+                            .test_id("dialog-ok")
+                            .role(AccessibilityRole::Button)
+                            .label("OK")
+                            .focusable(true)
+                            .on_focus(move || dialog_focus.set("ok"))
+                            .on_press(|| {})
+                            .child(text("OK")),
+                    ),
+                )
+        }))
+}
+
+#[test]
+fn tab_in_a_dialog_over_an_open_menu_does_not_close_the_covered_menu() {
+    for tab_key in ["tab", "shift+tab"] {
+        let mut app = start_with(nsh_testing::windowed_root::<MenuUnderDialog>());
+        // Open the menu from the keyboard so focus enters its first item.
+        app.app.press_key("tab").unwrap();
+        app.app.press_key("enter").unwrap();
+        app.app.wait_for("text:Open").unwrap();
+
+        // Open a modal dialog over the open menu and hold a covered focus
+        // underneath the dialog so `KeyFocus::covered` is active.
+        app.app.press_key("f9").unwrap();
+        app.app.wait_for("text:Dialog body").unwrap();
+        app.app.press_key("f8").unwrap();
+        app.app.wait_for("text:under_focus:true").unwrap();
+
+        // Tab / Shift+Tab while covered by the dialog moves focus into the dialog
+        // and must not trigger the covered menu's `for_focus` Tab-out binding.
+        app.app.press_key(tab_key).unwrap();
+        app.app.wait_for("text:dialog_focus:ok").unwrap();
+        app.app.settle();
+        assert!(
+            app.app.shows("Open"),
+            "{tab_key}: covered menu must stay open"
+        );
+        let texts = app.app.screen().texts();
+        let log = texts
+            .iter()
+            .find_map(|t| t.strip_prefix("log:"))
+            .unwrap_or_default();
+        assert!(
+            !log.contains("menu:false:Focus"),
+            "{tab_key}: covered menu must not close on Tab: {log}"
+        );
+    }
+}

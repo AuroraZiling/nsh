@@ -775,6 +775,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                     KeyOptions {
                         when: When::NotEditing,
                         repeat: false,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| {
@@ -794,6 +795,23 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
             change(false, reason);
         })
     };
+    // Track whether keyboard focus is inside any part of the popup (header,
+    // body with presets/calendar/time, or footer) so programmatic closes do
+    // not steal focus from unrelated controls on the page.
+    let in_popup_parts = stored(0u8);
+    let track_popup = |bit: u8| {
+        let part = element_ref();
+        part.on_focus_in(move || {
+            in_popup_parts.with(|bits| *bits |= bit);
+        });
+        part.on_focus_out(move || {
+            in_popup_parts.with(|bits| *bits &= !bit);
+        });
+        part
+    };
+    let popup_header = track_popup(1 << 0);
+    let popup_body = track_popup(1 << 1);
+    let popup_footer = track_popup(1 << 2);
     let presence = Presence {
         open: Rc::new(shown),
         dismiss,
@@ -804,11 +822,16 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
             }
             cx.emit(DatePickerEvent::Close);
         }),
-        // Back to the trigger, unless a press outside, disabling the picker or
-        // the app's `onChange` took the keyboard somewhere else.
+        // Back to the trigger, unless a press outside, disabling the picker,
+        // the app's `onChange`, or a programmatic close while focus is
+        // elsewhere took the keyboard somewhere else.
         back: Rc::new(move |popup| {
             let reason = open.take_closed_by();
-            if !props.disabled.get_untracked() && reason != Some(OpenChangeReason::PressOutside) {
+            let active = reason.is_some() || focused.get_untracked() || in_popup_parts.get() != 0;
+            if active
+                && !props.disabled.get_untracked()
+                && reason != Some(OpenChangeReason::PressOutside)
+            {
                 anchor.focus_back(popup);
             }
         }),
@@ -1010,14 +1033,15 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
             // The app's header and footer around the content, so the
             // keyboard's stops go header, calendar, footer.
             vec![
-                props.header.place(|h| h),
+                props.header.place(move |h| h.element_ref(&popup_header)),
                 view()
+                    .element_ref(&popup_body)
                     .app_class(props.content_class)
                     .inline_style(props.content_style)
                     .child(presets)
                     .child(view().child(calendar).child(time))
                     .into_element(),
-                props.footer.place(|f| f),
+                props.footer.place(move |f| f.element_ref(&popup_footer)),
             ]
         })
     };

@@ -730,6 +730,12 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         }),
     );
 
+    // The direction of a Tab that closed a searchable popup (`true` forward,
+    // `false` Shift+Tab), consumed when the popup starts to go.
+    let tabbed = stored(None::<bool>);
+    let uses_focus_past = move || {
+        props.searchable.get() && !crate::popup::dropdown_is_sheet(props.presentation.get())
+    };
     let hooks = Hooks {
         open: Rc::new(shown),
         selected: Rc::new(move |v| current.with(|c| c.as_ref() == Some(v))),
@@ -747,16 +753,23 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         }),
         // The keyboard goes back to the trigger, unless a press outside,
         // Tab, disabling the select or the app's `onChange` took it
-        // somewhere else.
+        // somewhere else. For a searchable popup, Tab moves focus past the
+        // trigger in the key's direction instead of leaving it at the popup's
+        // search field.
         back: Rc::new(move |popup| {
+            let tab = tabbed.replace(None);
             let reason = open.take_closed_by();
-            if !props.disabled.get_untracked()
-                && !matches!(
+            if !props.disabled.get_untracked() {
+                if reason == Some(OpenChangeReason::Focus)
+                    && let Some(forward) = tab
+                {
+                    anchor.focus_past(popup, forward);
+                } else if !matches!(
                     reason,
                     Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
-                )
-            {
-                anchor.focus_back(popup);
+                ) {
+                    anchor.focus_back(popup);
+                }
             }
         }),
         position: Rc::new(move |p: &OverlayPosition| {
@@ -816,14 +829,45 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             })
         }),
     };
-    // Tab past the trigger, or out of the list's search field, closes the
-    // list and moves the focus on.
+    // Tab past the trigger, or out of a sheet's search field, closes the
+    // list and lets the key move the focus on.
     {
         let change = change.clone();
         listbox::bind_tab_out(
-            shown,
+            move || shown() && !uses_focus_past(),
             Rc::new(move || change(false, OpenChangeReason::Focus)),
         );
+    }
+    // In a searchable desktop popup, the search field holds focus inside the
+    // popup window: consume Tab / Shift+Tab and move focus past the trigger
+    // as the popup closes (`ElementRef::focus_past`), matching `Menu`.
+    {
+        let change = change.clone();
+        effect(move || {
+            if !shown() {
+                return;
+            }
+            tabbed.replace(None);
+            if !uses_focus_past() {
+                return;
+            }
+            for (key, forward) in [("tab", true), ("shift+tab", false)] {
+                let change = change.clone();
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: When::Always,
+                        repeat: false,
+                        for_focus: true,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        tabbed.replace(Some(forward));
+                        change(false, OpenChangeReason::Focus);
+                    },
+                );
+            }
+        });
     }
     let toggle = change;
     // What makes the trigger the select's: its role, states and value for

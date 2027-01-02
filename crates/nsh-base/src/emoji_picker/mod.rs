@@ -1153,6 +1153,7 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
             KeyOptions {
                 when: When::Always,
                 repeat: false,
+                for_focus: true,
                 ..Default::default()
             },
             move |_| {

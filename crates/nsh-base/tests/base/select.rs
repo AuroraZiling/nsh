@@ -1063,11 +1063,6 @@ fn tab_closes_it_and_the_focus_moves_on() {
             !app.sent(trigger, &Command::Focus),
             "searchable {searchable}: the focus is not taken back"
         );
-        if searchable {
-            // The search field had the keyboard (`autoFocus`): Tab left
-            // it, not the trigger.
-            continue;
-        }
         // It went on: the trigger's keys open nothing.
         app.key("down");
         app.wait(Duration::from_millis(100)).unwrap();
@@ -3512,4 +3507,169 @@ fn a_popup_is_wider_by_the_padding_of_its_list() {
             assert!((shown - row).abs() < 0.5, "{os:?}: {shown}, not {row}");
         }
     }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct SearchableTabOrderProps {
+    controlled_open: bool,
+    refuse_focus: bool,
+}
+
+#[component]
+fn SearchableTabOrder(props: SearchableTabOrderProps) -> impl IntoElement {
+    let open = signal(false);
+    let before_focused = signal(false);
+    let after_focused = signal(false);
+    let log = signal(Vec::<String>::new());
+    let push = move |s: String| log.update(|l| l.push(s));
+    let controlled_open = props.controlled_open;
+    let refuse_focus = props.refuse_focus;
+    on_key("f9", move |_| open.set(false));
+    let mut el = select()
+        .items(fruits())
+        .searchable(true)
+        .accessibility_label("Food")
+        .trigger(
+            view()
+                .test_id("trigger")
+                .w(px(160.0))
+                .h(px(30.0))
+                .child(text("Pick")),
+        )
+        .on_open_change(move |e: &SelectEvent| {
+            if let SelectEvent::OpenChange(next, reason) = e {
+                push(format!("openChange:{next}:{reason:?}"));
+                let keep = refuse_focus && !*next && *reason == OpenChangeReason::Focus;
+                if controlled_open && !keep {
+                    open.set(*next);
+                }
+            }
+        });
+    if controlled_open {
+        el = el.open(move || Some(open.get()));
+    }
+    view()
+        .pt(px(40.0))
+        .pl(px(40.0))
+        .child(
+            view()
+                .test_id("before")
+                .focusable(true)
+                .w(px(80.0))
+                .h(px(30.0))
+                .on_focus(move || before_focused.set(true))
+                .on_blur(move || before_focused.set(false))
+                .on_press(|| {})
+                .child(text("Before")),
+        )
+        .child(el)
+        .child(
+            view()
+                .test_id("after")
+                .focusable(true)
+                .w(px(80.0))
+                .h(px(30.0))
+                .on_focus(move || after_focused.set(true))
+                .on_blur(move || after_focused.set(false))
+                .on_press(|| {})
+                .child(text("After")),
+        )
+        .child(text(move || {
+            format!(
+                "Focus: before={} after={}",
+                before_focused.get(),
+                after_focused.get()
+            )
+        }))
+        .child(text(move || format!("Log: {}", log.get().join(" "))))
+}
+
+fn start_searchable_tab_order(props: SearchableTabOrderProps) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<SearchableTabOrder>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:Pick").unwrap();
+    app
+}
+
+#[test]
+fn searchable_tab_moves_focus_past_the_trigger_and_controlled_refusal_does_not_stick() {
+    // Uncontrolled: Tab moves focus to the control after the trigger, and
+    // Shift+Tab moves focus to the control before the trigger.
+    let mut app = start_searchable_tab_order(SearchableTabOrderProps {
+        controlled_open: false,
+        refuse_focus: false,
+    });
+    app.press_key("tab").unwrap();
+    app.wait_for("text:Focus: before=true after=false").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("text:Focus: before=false after=false")
+        .unwrap();
+
+    app.press_key("down").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for_gone("role:listbox", Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("text:Focus: before=false after=true").unwrap();
+
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("text:Focus: before=false after=false")
+        .unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.wait_for_gone("role:listbox", Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("text:Focus: before=true after=false").unwrap();
+
+    // Controlled refusal of Tab / Shift+Tab must not leave stale `tabbed`
+    // state that later steals focus past the trigger on programmatic or
+    // Escape close.
+    let mut app = start_searchable_tab_order(SearchableTabOrderProps {
+        controlled_open: true,
+        refuse_focus: true,
+    });
+    app.press_key("tab").unwrap();
+    app.wait_for("text:Focus: before=true after=false").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("text:Focus: before=false after=false")
+        .unwrap();
+
+    app.press_key("down").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 1);
+    assert!(app.shows("Focus: before=false after=false"));
+
+    // Programmatic close returns focus to the trigger, not `after`.
+    app.press_key("f9").unwrap();
+    app.wait_for_gone("role:listbox", Duration::from_secs(5))
+        .unwrap();
+    app.settle();
+    assert!(app.shows("Focus: before=false after=false"));
+
+    // Trigger has focus again, so Down reopens it.
+    app.press_key("down").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 1);
+
+    // Escape closes and returns focus to the trigger, not `before`.
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:listbox", Duration::from_secs(5))
+        .unwrap();
+    app.settle();
+    assert!(app.shows("Focus: before=false after=false"));
+    app.press_key("down").unwrap();
+    app.wait_for("role:listbox").unwrap();
 }
