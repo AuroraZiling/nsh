@@ -334,6 +334,8 @@ fn footnote_search_view() -> impl IntoElement {
     .unwrap();
     let ranges = ranges_of(&markdown, "needle");
     let last = ranges[1];
+    let middle = ranges_of(&markdown, "Note 24 文字")[0];
+    let ranges = signal(ranges);
     let current = signal(Some(0));
     let view_ref = component_ref::<TextView>();
     view()
@@ -343,12 +345,19 @@ fn footnote_search_view() -> impl IntoElement {
                     .test_id("view")
                     .component_ref(&view_ref)
                     .markdown(SharedString::from(markdown))
-                    .search_matches(ranges)
+                    .search_matches(move || ranges.get())
                     .current_search_match(move || current.get()),
             ),
         )
         .child(button("Next", move || {
             current.set(Some(1));
+            view_ref.api::<TextViewApi>().unwrap().reveal_range(last);
+        }))
+        .child(button("Middle", move || {
+            view_ref.api::<TextViewApi>().unwrap().reveal_range(middle);
+        }))
+        .child(button("Without search", move || {
+            ranges.set(Vec::new());
             view_ref.api::<TextViewApi>().unwrap().reveal_range(last);
         }))
 }
@@ -404,6 +413,25 @@ fn a_match_in_a_distant_footnote_can_be_revealed_with_culling() {
         visible,
     )
     .unwrap();
+}
+
+#[test]
+fn a_footnote_outside_the_search_matches_comes_into_view() {
+    for culling in [false, true] {
+        let mut app = open_footnotes(culling);
+        for (button, note) in [
+            ("text:Middle", "text:Note 24 文字"),
+            ("text:Without search", "text:Last needle"),
+        ] {
+            let visible = |screen: &nsh_testing::Screen| {
+                screen.layout(note).unwrap().is_some_and(|row| !row.clipped)
+            };
+            assert!(!visible(app.screen()));
+            app.press(button).unwrap();
+            assert!(app.settle());
+            assert!(visible(app.screen()), "{note}, culling={culling}");
+        }
+    }
 }
 
 static NOTES_MADE: AtomicUsize = AtomicUsize::new(0);

@@ -49,7 +49,9 @@ colored with the theme's tokens; the app restyles each part over it.
   memo marks them from the end of the body's UTF-16 walk in `Document::plain_text` order. Each note
   reads its own marked content, so a new query leaves the other notes and their open disclosures in place.
   Moving the current match updates the affected spans directly, without marking the notes again. Their
-  texts remain available to `revealRange` even far outside the scroll's viewport.
+  texts remain available to `revealRange` even far outside the scroll's viewport. A range outside the matches
+  uses the block containing its start. The notes keep their own block targets in plain-text order so the body
+  can grow without renumbering them.
 - **Built on `Text`** (`text.md`): every paragraph, heading, table cell and code block is one native text
   block, so wrapping, font scale, selection, span backgrounds (inline code and keycaps), pressable
   spans (links) and inline attachments (images, inline custom nodes, the caret) are the text element's, with nothing of

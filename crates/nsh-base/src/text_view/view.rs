@@ -450,7 +450,7 @@ impl TextViewApi {
     /// in. A range past the end reveals the last block.
     pub fn reveal_range(&self, range: TextViewRange) {
         let blocks = self.blocks.clone();
-        let (matches, document) = (self.props.search_matches, self.document);
+        let matches = self.props.search_matches;
         // The blocks a new current match leaves and enters are made again
         // with the change: their texts are known once that is shown.
         request_animation_frame(move |_| {
@@ -482,9 +482,7 @@ impl TextViewApi {
                     });
                 }
                 None => {
-                    let block =
-                        document.with_untracked(|d| super::search::block_at(d, range.start));
-                    if let Some(root) = block.and_then(|i| blocks.roots.borrow().get(&i).copied()) {
+                    if let Some(root) = blocks.root_at(range.start) {
                         root.reveal(options);
                     }
                 }
@@ -515,12 +513,27 @@ pub(super) struct RowsShown {
     /// through only when a match has no text yet.
     lists: std::cell::RefCell<std::collections::HashMap<usize, (SharedBlock, ShownRuns)>>,
     roots: std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>,
+    /// The notes stay in place as a streaming body gains blocks. Number
+    /// their roots separately, in the order of `Document::plain_text`.
+    note_roots: std::cell::RefCell<Option<Rc<[ElementRef]>>>,
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
     links: std::cell::Cell<bool>,
 }
 
 impl RowsShown {
+    fn root_at(&self, at: u32) -> Option<ElementRef> {
+        self.document.with_untracked(|d| {
+            let i = super::search::block_at(d, at)?;
+            if i < d.blocks.len() {
+                self.roots.borrow().get(&i).copied()
+            } else {
+                let notes = self.note_roots.borrow();
+                notes.as_ref()?.get(i - d.blocks.len()).copied()
+            }
+        })
+    }
+
     fn text_of(&self, index: usize) -> Option<ElementRef> {
         self.found.borrow().get(index).copied().flatten()
     }
@@ -801,6 +814,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         found: Default::default(),
         lists: Default::default(),
         roots: Default::default(),
+        note_roots: Default::default(),
         links: Default::default(),
     });
     let row_blocks = blocks.clone();
@@ -1060,8 +1074,16 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 None
             };
             if notes.is_empty() {
+                *blocks.note_roots.borrow_mut() = None;
                 return Vec::from_iter(menu);
             }
+            // Keep the same handles when a match changes in a note.
+            let roots: Rc<[ElementRef]> = notes
+                .iter()
+                .flat_map(|note| &note.children)
+                .map(|_| element_ref())
+                .collect();
+            *blocks.note_roots.borrow_mut() = Some(roots.clone());
             let mut cx = Cx::read(&props, cx, plugins.clone(), math_loaded, blocks.clone());
             cx.matches = cx.footnote_matches();
             let cx = Rc::new(cx);
@@ -1081,6 +1103,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             // viewport.
             let mut runs = Vec::new();
             let mut from = 0;
+            let mut block = 0;
             while from < notes.len() {
                 let mut end = from + 1;
                 if !holds_state(&notes[from].children) {
@@ -1092,37 +1115,41 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     }
                 }
                 let before = tasks_before;
-                tasks_before += notes[from..end]
-                    .iter()
-                    .flat_map(|note| &note.children)
-                    .map(Block::tasks)
-                    .sum::<u32>();
+                let first = block;
+                for child in notes[from..end].iter().flat_map(|note| &note.children) {
+                    block += 1;
+                    tasks_before += child.tasks();
+                }
                 let marked = computed(move || {
                     marked_notes.with(|n| {
                         let n = n.get(from..end.min(n.len())).unwrap_or_default();
                         n.iter().any(Option::is_some).then(|| n.to_vec())
                     })
                 });
-                let (notes, cx) = (notes.clone(), cx.clone());
+                let (notes, cx, roots) = (notes.clone(), cx.clone(), roots.clone());
                 runs.push(dynamic(move || {
                     let marked = marked.get().unwrap_or_default();
                     cx.task.set(before);
+                    let mut block = first;
                     notes[from..end]
                         .iter()
                         .enumerate()
                         .map(|(i, note)| {
                             let marked = marked.get(i).and_then(Option::as_deref);
+                            let start = block;
+                            block += note.children.len();
                             cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
                                 .child(cx.part(
                                     cx.chrome(text(format!("{}.", note.index))),
                                     Part::FootnoteLabel,
                                 ))
                                 .child(cx.with_line(SMALL_SIZE * 1.6, || {
-                                    cx.blocks(
+                                    cx.blocks_with_roots(
                                         view().flex_col().flex_1().gap(px(4.0)),
                                         marked.unwrap_or(&note.children),
                                         &format!("f{}", note.index),
                                         false,
+                                        &roots[start..block],
                                     )
                                 }))
                                 .into_element()
@@ -1567,6 +1594,22 @@ impl Cx {
         key: &str,
         tail: bool,
     ) -> E {
+        self.blocks_with_roots(column, blocks, key, tail, &[])
+    }
+
+    fn blocks_with_roots<E: ParentElement + Styled>(
+        &self,
+        mut column: E,
+        blocks: &[Block],
+        key: &str,
+        tail: bool,
+        roots: &[ElementRef],
+    ) -> E {
+        // A one-block note can use the column itself. Longer notes need
+        // one target per block, as in the body.
+        if let [root] = roots {
+            column = column.element_ref(root);
+        }
         // A terminal draws nothing for a rule (the blank row between the
         // blocks around it is the break) nor for a paragraph of images
         // without alt text: they take no row, and no blank row either.
@@ -1579,7 +1622,16 @@ impl Cx {
         let n = shown.len();
         column.children(shown.iter().enumerate().map(|(at, &(i, b))| {
             let before = Before::of(shown_before(shown[..at].iter().map(|(_, b)| *b)));
-            self.block(b, &format!("{key}.{i}"), tail && at + 1 == n, before)
+            let block = self.block(b, &format!("{key}.{i}"), tail && at + 1 == n, before);
+            if roots.len() > 1 {
+                view()
+                    .__pass_position(true)
+                    .element_ref(&roots[i])
+                    .child(block)
+                    .into_element()
+            } else {
+                block
+            }
         }))
     }
 

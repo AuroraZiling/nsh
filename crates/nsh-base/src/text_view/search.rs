@@ -101,22 +101,26 @@ pub(crate) fn mark(
     Parsed { blocks, footnotes }
 }
 
-/// The place of the block of `parsed` that UTF-16 offset `at` of its plain
-/// text falls in (a blank line between blocks, the one after it), the
-/// last block past the end, none in an empty document.
+/// The block containing UTF-16 offset `at`, counting the notes' blocks
+/// after the body's. A blank line belongs to the following block. Past the
+/// end take the last block, or none in an empty document.
 pub(crate) fn block_at(parsed: &Parsed, at: u32) -> Option<usize> {
+    let body = parsed.blocks.iter().map(|b| &**b);
+    let notes = parsed.footnotes.iter().flat_map(|note| &note.children);
     let mut cursor = 0;
-    for (i, block) in parsed.blocks.iter().enumerate() {
+    let mut last = None;
+    for (i, block) in body.chain(notes).enumerate() {
         // As `Document::plain_text`: a blank line after any text.
         if cursor > 0 {
             cursor += 2;
         }
         cursor += block_units(block);
+        last = Some(i);
         if at < cursor {
-            return Some(i);
+            break;
         }
     }
-    parsed.blocks.len().checked_sub(1)
+    last
 }
 
 /// The length of `text` in UTF-16 code units.
@@ -842,6 +846,15 @@ mod tests {
         assert_eq!(block_at(&doc, 15), Some(2));
         assert_eq!(block_at(&doc, 99), Some(2));
         assert_eq!(block_at(&parsed(""), 0), None);
+    }
+
+    #[test]
+    fn block_at_counts_every_block_in_the_notes() {
+        let doc = parsed("🦀[^a][^b]\n\n[^a]: 前\n\n    🦀\n\n[^b]: Last");
+        assert_eq!(doc.document().plain_text(), "🦀[1][2]\n\n前\n\n🦀\n\nLast");
+        for (at, block) in [(7, 0), (8, 1), (10, 1), (11, 2), (14, 2), (15, 3), (99, 3)] {
+            assert_eq!(block_at(&doc, at), Some(block), "at={at}");
+        }
     }
 
     #[test]
